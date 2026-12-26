@@ -314,6 +314,9 @@ if timeout ~= nil and (type(timeout) ~= "number" or timeout < 0) then
 error("WaitForChild timeout must be a non-negative number", 2)
 end
 local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
 local found = find_child_direct(self, name)
 if found ~= nil then
 return found
@@ -378,6 +381,11 @@ env.clipboard_writes = 0
 env.services = {}
 env._hooks = {}     -- proxy -> 当前生效函数
 env._hook_orig = setmetatable({}, { __mode = "k" }) -- proxy -> 原始函数
+env._mthooks = {}   -- hookmetamethod 的记录 { mt, name, old }，reset 时倒序还原
+env._flushing = false -- flush 重入护栏（队列任务里再调 task.wait/flush 时不递归）
+env._in_delays = false -- run_due_delays 重入护栏
+env.gc_truncated = false -- 上一次 getgc 是否撞到上限
+env.gc_limit = opts.gc_limit or 50000 -- getgc 最多收多少个表（默认 50000，可调小来测截断）
 local shared = {}
 env.shared = shared
 local function hookable(fn)
@@ -460,8 +468,13 @@ Headers = {},
 end),
 }
 env.Instance = {}
+local env_inst_mt = {}
+for k, v in pairs(inst_mt) do
+env_inst_mt[k] = v
+end
+env._inst_mt = env_inst_mt
 local function make_instance(class_name, internal)
-local inst = setmetatable({}, inst_mt)
+local inst = setmetatable({}, env_inst_mt)
 STATE[inst] = {
 props = { ClassName = class_name, Name = class_name, Text = "", Parent = nil },
 signals = {},
@@ -513,6 +526,10 @@ end
 if type(limit) ~= "number" or limit < 0 or limit % 1 ~= 0 then
 error("flush limit must be a non-negative integer", 2)
 end
+if self._flushing then
+return 0
+end
+self._flushing = true
 local ran = 0
 while ran < limit and self._head < #self._queue do
 self._head = self._head + 1
@@ -526,6 +543,7 @@ end
 if self._head >= #self._queue or self._head >= 64 then
 self._queue, self._head = compact_queue(self._queue, self._head)
 end
+self._flushing = false
 return ran
 end
 function env:pending()
@@ -607,7 +625,13 @@ end
 if type(fn) ~= "function" then
 error("BindToRenderStep expects a function", 2)
 end
-self._bound[#self._bound + 1] = { name = name, prio = tonumber(prio) or 0, fn = fn }
+self._bind_seq = (self._bind_seq or 0) + 1
+self._bound[#self._bound + 1] = {
+name = name,
+prio = tonumber(prio) or 0,
+fn = fn,
+seq = self._bind_seq, -- 同 prio 时按绑定顺序排（table.sort 本身不稳定）
+}
 return nil
 end
 function svc:UnbindFromRenderStep(name)
@@ -711,6 +735,10 @@ end
 table.insert(list, pos, { due = due, fn = fn, args = args })
 end
 local function run_due_delays()
+if env._in_delays then
+return 0
+end
+env._in_delays = true
 local list = env._delays
 local ran = 0
 while #list > 0 and list[1].due <= env.now do
@@ -721,6 +749,7 @@ if not ok then
 env.errors[#env.errors + 1] = { stage = "task", err = err }
 end
 end
+env._in_delays = false
 return ran
 end
 local function task_wait(t)
@@ -776,7 +805,10 @@ for i = 1, #rs._bound do
 steps[i] = rs._bound[i]
 end
 table.sort(steps, function(a, b)
+if a.prio ~= b.prio then
 return a.prio < b.prio
+end
+return a.seq < b.seq
 end)
 for i = 1, #steps do
 local ok, err = pcall(steps[i].fn, dt)
@@ -785,6 +817,8 @@ self.errors[#self.errors + 1] = { stage = "signal", err = err }
 end
 end
 end
+local _, errs3 = rs.Stepped:Fire(dt)
+report_signal_errs(self, errs3)
 local _, errs2 = rs.Heartbeat:Fire(dt)
 report_signal_errs(self, errs2)
 end
@@ -803,8 +837,9 @@ end
 self._gc[#self._gc + 1] = obj
 return true
 end
-local function scan_tables(roots)
+local function scan_tables(roots, limit)
 local out, seen, queue = {}, {}, {}
+local truncated = false
 local function push(v)
 if type(v) ~= "table" or seen[v] then
 return
@@ -821,7 +856,11 @@ end
 end
 end
 local head = 1
-while head <= #queue and #out < 50000 do
+while head <= #queue do
+if #out >= limit then
+truncated = true
+break
+end
 local t = queue[head]
 head = head + 1
 out[#out + 1] = t
@@ -834,10 +873,12 @@ push(v)
 end
 end
 end
-return out
+return out, truncated
 end
 env.getgc = hookable(function()
-return scan_tables({ env.shared, env.instances, env._gc })
+local out, truncated = scan_tables({ env.shared, env.instances, env._gc }, env.gc_limit)
+env.gc_truncated = truncated
+return out
 end)
 function env.hookfunction(target, hook)
 if type(target) ~= "function" then
@@ -897,6 +938,7 @@ error("hookmetamethod: object has no metatable", 2)
 end
 local old = mt[name]
 mt[name] = hook
+env._mthooks[#env._mthooks + 1] = { mt = mt, name = name, old = old }
 return old
 end
 env.setclipboard = hookable(function(text)
@@ -930,8 +972,16 @@ self._gc = {}
 self._delays = {}
 self._hooks = {}
 self._keys = {}
+self._flushing = false
+self._in_delays = false
+self.gc_truncated = false
 self.clipboard = nil
 self.now = 0
+for i = #self._mthooks, 1, -1 do
+local h = self._mthooks[i]
+h.mt[h.name] = h.old
+end
+self._mthooks = {}
 for k in pairs(shared) do
 shared[k] = nil
 end
@@ -1766,6 +1816,203 @@ eq("clipboard/writes", env.clipboard_writes, 1)
 env:reset()
 eq("clipboard/reset", env.clipboard, nil)
 eq("reset/now", env.now, 0)
+end
+do
+local env = M.new()
+local done = 0
+local function chain(i)
+env.task.spawn(function()
+done = done + 1
+if i < 300 then
+chain(i + 1)
+end
+env.task.wait(0)
+end)
+end
+chain(1)
+env:flush(1000)
+eq("review/nested_flush_done", done, 300)
+eq("review/nested_flush_errors", #env.errors, 0)
+eq("review/nested_flush_pending", env:pending(), 0)
+eq("review/flushing_flag_cleared", env._flushing, false)
+eq("review/nested_wait_not_reentrant", env:flush(), 0)
+local env2 = M.new()
+local dcount = 0
+local function dchain(i)
+env2.task.delay(0, function()
+dcount = dcount + 1
+if i < 50 then
+dchain(i + 1)
+end
+env2.task.wait(0)
+end)
+end
+dchain(1)
+env2:advance(0)
+eq("review/delay_wait_count", dcount, 50)
+eq("review/delay_wait_errors", #env2.errors, 0)
+eq("review/in_delays_flag_cleared", env2._in_delays, false)
+local e1, e2 = M.new(), M.new()
+local i1, i2 = e1.Instance.new("Part"), e2.Instance.new("Part")
+i1.Name = "A"
+i2.Name = "B"
+e1.hookmetamethod(i1, "__index", function()
+return "hooked"
+end)
+eq("review/mt_own_env", i1.Foo, "hooked")
+eq("review/mt_other_env_prop", i2.Name, "B")
+eq("review/mt_other_env_method", i2:IsA("Part"), true)
+eq("review/mt_mthooks_count", #e1._mthooks, 1)
+eq("review/mt_other_raw_mt_differs", e1.getrawmetatable(i1) == e2.getrawmetatable(i2), false)
+e1:reset()
+eq("review/mt_reset_restores", i1.Name, "A")
+eq("review/mt_reset_clears_list", #e1._mthooks, 0)
+eq("review/mt_after_reset_method", i1:IsA("Part"), true)
+local g = M.new({ gc_limit = 2 })
+local inst = g.Instance.new("Part")
+local one = g.getgc()
+check("review/gc_includes_instance", #one == 1 and one[1] == inst)
+eq("review/gc_not_truncated", g.gc_truncated, false)
+g.shared.a = {}
+g.shared.b = {}
+local three = g.getgc()
+eq("review/gc_limit_capped", #three, 2)
+eq("review/gc_truncated_flag", g.gc_truncated, true)
+g:reset()
+eq("review/gc_truncated_after_reset", g.gc_truncated, false)
+eq("review/gc_default_limit", M.new().gc_limit, 50000)
+local t = M.new()
+local rs = t.game:GetService("RunService")
+local log = {}
+rs.RenderStepped:Connect(function(dt)
+log[#log + 1] = "render:" .. dt
+end)
+rs.Stepped:Connect(function(dt)
+log[#log + 1] = "stepped:" .. dt
+end)
+rs.Heartbeat:Connect(function(dt)
+log[#log + 1] = "hb:" .. dt
+end)
+t:advance(0.25)
+eq("review/frame_count", #log, 3)
+eq("review/frame_render", log[1], "render:0.25")
+eq("review/frame_stepped", log[2], "stepped:0.25")
+eq("review/frame_heartbeat", log[3], "hb:0.25")
+t:advance(0)
+eq("review/advance_zero_fires", #log, 6)
+eq("review/advance_zero_dt", log[4], "render:0")
+local order = {}
+for i = 1, 40 do
+rs:BindToRenderStep("b" .. i, 50, function()
+order[#order + 1] = i
+end)
+end
+t:advance(0)
+local stable = #order == 40
+for i = 1, 40 do
+if order[i] ~= i then
+stable = false
+end
+end
+check("review/bind_same_prio_stable", stable)
+rs:UnbindFromRenderStep("b1")
+eq("review/unbind_keeps_rest", #rs._bound, 39)
+local t2 = M.new()
+local rs2 = t2.game:GetService("RunService")
+local order2 = {}
+rs2:BindToRenderStep("hi", 200, function()
+order2[#order2 + 1] = "hi"
+end)
+rs2:BindToRenderStep("lo", 100, function()
+order2[#order2 + 1] = "lo"
+end)
+t2:advance(0)
+eq("review/bind_prio_first", order2[1], "lo")
+eq("review/bind_prio_second", order2[2], "hi")
+local p = M.new()
+local p1 = p.Instance.new("Folder")
+p1.Name = "P1"
+local p2 = p.Instance.new("Folder")
+p2.Name = "P2"
+local child = p.Instance.new("Part")
+child.Name = "C"
+local ev = {}
+p1.ChildRemoved:Connect(function()
+ev[#ev + 1] = "removed"
+end)
+p2.ChildAdded:Connect(function()
+ev[#ev + 1] = "added"
+end)
+child.Changed:Connect(function(k)
+ev[#ev + 1] = "changed:" .. tostring(k)
+end)
+child:GetPropertyChangedSignal("Parent"):Connect(function(v, o)
+ev[#ev + 1] = "sig:" .. tostring(v and v.Name) .. "<-" .. tostring(o and o.Name)
+end)
+child.Parent = p1
+ev = {}
+child.Parent = p2
+eq("review/parent_ev1", ev[1], "removed")
+eq("review/parent_ev2", ev[2], "added")
+eq("review/parent_ev3", ev[3], "sig:P2<-P1")
+eq("review/parent_ev4", ev[4], "changed:Parent")
+eq("review/parent_ev_count", #ev, 4)
+ev = {}
+child.Parent = p2
+eq("review/parent_same_no_events", #ev, 0)
+local ch_n, ch_v = 0, nil
+child.Changed:Connect(function(...)
+ch_n = select("#", ...)
+ch_v = ...
+end)
+local sig_n, sig_new, sig_old = 0, nil, nil
+child:GetPropertyChangedSignal("Name"):Connect(function(...)
+sig_n = select("#", ...)
+sig_new, sig_old = ...
+end)
+child.Name = "D"
+eq("review/changed_argc", ch_n, 1)
+eq("review/changed_arg1", ch_v, "Name")
+eq("review/propsig_argc", sig_n, 2)
+eq("review/propsig_new", sig_new, "D")
+eq("review/propsig_old", sig_old, "C")
+local d = p.Instance.new("Folder")
+local dk = p.Instance.new("Part")
+dk.Parent = d
+d:Destroy()
+eq("review/wait_destroyed_children_empty", #d:GetChildren(), 0)
+eq("review/wait_destroyed_timeout_nil", d:WaitForChild("nope", 1), nil)
+check("review/wait_destroyed_raises", (raises(function()
+d:WaitForChild("nope")
+end)))
+local ok_fake, err_fake = raises(function()
+d.WaitForChild({}, "x", 1)
+end)
+check("review/wait_noninstance_msg",
+ok_fake and string.find(err_fake, "instance is not initialized", 1, true) ~= nil, err_fake)
+local r = M.new({ tick_base = 500 })
+r:route("https://mock.local/r", function()
+return "r"
+end)
+local ws = r.game:GetService("Workspace")
+r.task.wait(3)
+r.setclipboard("x")
+local hcalls = 0
+r.hookfunction(r.game.HttpGet, function()
+hcalls = hcalls + 1
+return "hooked"
+end)
+eq("review/reset_pre_hook", r.game:HttpGet("https://mock.local/r"), "hooked")
+r:reset()
+eq("review/reset_clipboard_writes_kept", r.clipboard_writes, 1)
+eq("review/reset_clipboard_cleared", r.clipboard, nil)
+eq("review/reset_services_kept", r.game:GetService("Workspace"), ws)
+eq("review/reset_tick_base_kept", r.tick(), 500)
+eq("review/reset_routes_kept", #r._routes, 1)
+eq("review/reset_hook_cleared", r.game:HttpGet("https://mock.local/r"), "r")
+eq("review/reset_hook_calls", hcalls, 1)
+check("review/reset_hook_orig_kept", r._hook_orig[r.game.HttpGet] ~= nil)
+eq("review/reset_now", r.now, 0)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
