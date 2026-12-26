@@ -5,7 +5,7 @@ return { n = select("#", ...), ... }
 end
 local M = {}
 local function new_signal()
-local sig = { _listeners = {}, _seq = 0 }
+local sig = { _listeners = {}, _conns = {}, _seq = 0 }
 function sig:Connect(fn)
 if type(fn) ~= "function" then
 error("Connect expects a function", 2)
@@ -20,9 +20,25 @@ return false
 end
 conn.Connected = false
 sig._listeners[id] = nil
+sig._conns[id] = nil
 return true
 end
+self._conns[id] = conn
 return conn
+end
+function sig:DisconnectAll()
+local n = 0
+for id, conn in pairs(self._conns) do
+if conn.Connected ~= false then
+conn.Connected = false
+n = n + 1
+end
+self._conns[id] = nil
+end
+for id in pairs(self._listeners) do
+self._listeners[id] = nil
+end
+return n
 end
 function sig:Count()
 local n = 0
@@ -133,13 +149,9 @@ local st = STATE[self]
 st.destroyed = true
 st.props.Parent = nil
 for _, sig in pairs(st.signals) do
-for id in pairs(sig._listeners) do
-sig._listeners[id] = nil
+sig:DisconnectAll()
 end
-end
-for id in pairs(st.changed._listeners) do
-st.changed._listeners[id] = nil
-end
+st.changed:DisconnectAll()
 return nil
 end
 function inst_methods:IsDestroyed()
@@ -426,6 +438,7 @@ end
 end
 end
 function guard_impl.run(obj, key, fn, ...)
+guard_check_obj(obj)
 if type(fn) ~= "function" then
 error("fn must be a function", 2)
 end
@@ -729,6 +742,17 @@ local fired, errs = sig:Fire(1)
 eq("signal/direct_fired", fired, 2)
 eq("signal/direct_errs", #errs, 1)
 check("signal/bad_connect", (raises(function() sig:Connect("no") end)))
+local s2 = new_signal()
+local c2a = s2:Connect(function() end)
+local c2b = s2:Connect(function() end)
+eq("signal/dall_count", s2:DisconnectAll(), 2)
+eq("signal/dall_count_again", s2:DisconnectAll(), 0)
+eq("signal/dall_empty", s2:Count(), 0)
+eq("signal/dall_connected_false", c2a.Connected, false)
+eq("signal/dall_disconnect_false", c2b.Disconnect(), false)
+local c2c = s2:Connect(function() end)
+eq("signal/dall_reusable", s2:Count(), 1)
+c2c.Disconnect()
 check("inst/changed_readonly", (raises(function() label.Changed = 1 end)))
 check("inst/internal_key_readonly", (raises(function() label._props = {} end)))
 check("inst/non_string_key", (raises(function() label[1] = "x" end)))
@@ -743,6 +767,8 @@ label:GetPropertyChangedSignal("Name"):Connect(function() killed = killed + 1 en
 local text_sig = label:GetPropertyChangedSignal("Text")
 local changed_sig = label.Changed
 local name_sig = label:GetPropertyChangedSignal("Name")
+local keep_conn = label:GetPropertyChangedSignal("Text"):Connect(function() end)
+local keep_conn_changed = label.Changed:Connect(function() end)
 check("inst/sig_listeners_before", text_sig:Count() > 0 and changed_sig:Count() > 0
 and name_sig:Count() > 0)
 label:Destroy()
@@ -754,6 +780,9 @@ eq("inst/changed_cleared", changed_sig:Count(), 0)
 local left = text_sig:Fire("x", "") + changed_sig:Fire("Text") + name_sig:Fire("y", "x")
 eq("inst/cleared_no_fire", left, 0)
 eq("inst/cleared_cb_untouched", killed, 0)
+eq("inst/conn_after_destroy_false", keep_conn.Connected, false)
+eq("inst/conn_disconnect_after_destroy", keep_conn.Disconnect(), false)
+eq("inst/changed_conn_after_destroy_false", keep_conn_changed.Connected, false)
 check("inst/destroy_twice_ok", not (raises(function() label:Destroy() end)))
 local ok_d, err_d = raises(function() label.Text = "nope" end)
 check("inst/set_after_destroy", ok_d and string.find(err_d, "destroyed", 1, true) ~= nil, err_d)
@@ -821,6 +850,16 @@ env.task.spawn(function() end)
 env:flush(1)
 eq("task/head_after_partial", env._head, 1)
 eq("task/pending_after_partial", env:pending(), 1)
+env:reset()
+for i = 1, 70 do
+env.task.spawn(function() end)
+end
+eq("task/flush_64", env:flush(64), 64)
+eq("task/compacted_at_64", env._head, 0)
+eq("task/pending_after_64", env:pending(), 6)
+eq("task/flush_over_limit", env:flush(100), 6)
+eq("task/empty_after_over", env:pending(), 0)
+eq("task/flush_over_limit_empty", env:flush(100), 0)
 env:reset()
 eq("reset/requests", #env.requests, 0)
 eq("reset/errors", #env.errors, 0)
