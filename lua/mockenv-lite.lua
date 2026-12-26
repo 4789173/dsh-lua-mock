@@ -428,7 +428,7 @@ env._mthooks = {}   -- hookmetamethod 的记录 { mt, name, old }，reset 时倒
 env._flushing = false -- flush 重入护栏（队列任务里再调 task.wait/flush 时不递归）
 env._in_delays = false -- run_due_delays 重入护栏
 env.delay_budget = 10000 -- 单次 run_due_delays 最多执行多少个到期延迟（防自续期死循环）
-env.delays_truncated = false -- 上一次是否因撞 delay_budget 停手（剩余留在队列里）
+env.delays_truncated = false -- 最近一次 run_due_delays 是否因撞 delay_budget 停手（每次进 run_due_delays 先清零）
 env.gc_truncated = false -- 上一次 getgc 是否撞到上限
 env.gc_limit = opts.gc_limit or 50000 -- getgc 最多收多少个表（默认 50000，可调小来测截断）
 local shared = {}
@@ -783,11 +783,15 @@ local function run_due_delays()
 if env._in_delays then
 return 0
 end
+local budget = env.delay_budget
+if type(budget) ~= "number" or budget < 0 or budget % 1 ~= 0 then
+error("delay_budget must be a non-negative integer", 2)
+end
 env._in_delays = true
+env.delays_truncated = false -- 每次重算：只反映最近一次是否被预算截下
 local list = env._delays
 local ran = 0
-local budget = env.delay_budget
-while #list > 0 and list[1].due <= env.now and ran < budget do
+while #list > 0 and list[1].due <= env.now and ran < budget and env._delays == list do
 local item = table.remove(list, 1)
 ran = ran + 1
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
@@ -795,7 +799,7 @@ if not ok then
 env.errors[#env.errors + 1] = { stage = "task", err = err }
 end
 end
-if #list > 0 and list[1].due <= env.now then
+if env._delays == list and #list > 0 and list[1].due <= env.now then
 env.delays_truncated = true
 end
 env._in_delays = false
@@ -1027,23 +1031,41 @@ self.gc_truncated = false
 self.delays_truncated = false
 self.clipboard = nil
 self.now = 0
-local svc = self.services
-local function drop_signals(name, fields)
-local s = svc[name]
-if s == nil then
-return
-end
-for i = 1, #fields do
-local sig = s[fields[i]]
+local function clear_signal(sig)
 if type(sig) == "table" and type(sig.DisconnectAll) == "function" then
 sig:DisconnectAll()
 end
 end
+local function clear_instance_signals(inst)
+local st = STATE[inst]
+if st == nil then
+return
 end
-drop_signals("Players", { "PlayerAdded", "PlayerRemoving" })
-drop_signals("RunService", { "Heartbeat", "RenderStepped", "Stepped" })
-drop_signals("UserInputService", { "InputBegan", "InputEnded", "InputChanged" })
-local rs = svc.RunService
+for _, sig in pairs(st.signals) do
+clear_signal(sig)
+end
+clear_signal(st.changed)
+clear_signal(st.child_added)
+clear_signal(st.child_removed)
+end
+for _, svc in pairs(self.services) do
+if type(svc) == "table" then
+if STATE[svc] ~= nil then
+clear_instance_signals(svc)
+else
+for _, v in pairs(svc) do
+if type(v) == "table" then
+if STATE[v] ~= nil then
+clear_instance_signals(v)
+else
+clear_signal(v)
+end
+end
+end
+end
+end
+end
+local rs = self.services.RunService
 if rs ~= nil and rs._bound ~= nil then
 rs._bound = {}
 end
@@ -1160,6 +1182,7 @@ guard_bucket(obj)[key] = true
 return true
 end
 function guard_impl.release(obj, key)
+guard_check_obj(obj)
 guard_check_key(key)
 local b = guard_state[obj]
 if b ~= nil then
@@ -2228,6 +2251,71 @@ ok_k2 and string.find(err_k2, "guard key must not be nil", 1, true) ~= nil, err_
 local ok_k3, err_k3 = raises(function() guard_impl.run(gobj, nil, function() end) end)
 check("review/guard_run_nil_key",
 ok_k3 and string.find(err_k3, "guard key must not be nil", 1, true) ~= nil, err_k3)
+local db4 = M.new()
+db4.delay_budget = 1
+local db4n = 0
+for i = 1, 3 do
+db4.task.delay(0, function() db4n = db4n + 1 end)
+end
+eq("selfcheck/trunc_first_ran", db4:advance(0), 1)
+eq("selfcheck/trunc_first_flag", db4.delays_truncated, true)
+db4.delay_budget = 10
+eq("selfcheck/trunc_drain_ran", db4:advance(0), 2)
+eq("selfcheck/trunc_flag_cleared", db4.delays_truncated, false)
+eq("selfcheck/trunc_drain_done", db4n, 3)
+local dbv = M.new()
+dbv.task.delay(0, function() end)
+dbv.delay_budget = "x"
+local ok_b1, err_b1 = raises(function() dbv:advance(0) end)
+check("selfcheck/delay_budget_string",
+ok_b1 and string.find(err_b1, "delay_budget must be a non-negative integer", 1, true) ~= nil, err_b1)
+dbv.delay_budget = 1.5
+check("selfcheck/delay_budget_float", (raises(function() dbv:advance(0) end)))
+dbv.delay_budget = -1
+check("selfcheck/delay_budget_negative", (raises(function() dbv:advance(0) end)))
+dbv.delay_budget = 0
+eq("selfcheck/delay_budget_zero_ran", dbv:advance(0), 0)
+eq("selfcheck/delay_budget_zero_kept", dbv.delays_truncated, true)
+eq("selfcheck/delay_budget_zero_queue", #dbv._delays, 1)
+local r2 = M.new()
+local r2fired = {}
+r2.task.delay(0, function()
+r2fired[#r2fired + 1] = "a"
+r2:reset()
+end)
+r2.task.delay(0, function() r2fired[#r2fired + 1] = "b" end)
+r2.task.delay(0, function() r2fired[#r2fired + 1] = "c" end)
+eq("selfcheck/reset_in_delay_ran", r2:advance(0), 1)
+eq("selfcheck/reset_in_delay_only_first", #r2fired, 1)
+eq("selfcheck/reset_in_delay_first", r2fired[1], "a")
+eq("selfcheck/reset_in_delay_queue_empty", #r2._delays, 0)
+eq("selfcheck/reset_in_delay_flag", r2.delays_truncated, false)
+eq("selfcheck/reset_in_delay_indelays", r2._in_delays, false)
+local w2 = M.new()
+local wsvc = w2.game:GetService("Workspace")
+local wfired = 0
+wsvc.ChildAdded:Connect(function() wfired = wfired + 1 end)
+wsvc.Changed:Connect(function() wfired = wfired + 1 end)
+local wp = w2.Instance.new("Part")
+wp.Parent = wsvc
+eq("selfcheck/reset_ws_before", wfired, 1)
+w2:reset()
+local wp2 = w2.Instance.new("Part")
+wp2.Parent = wsvc
+eq("selfcheck/reset_ws_no_fire_after", wfired, 1)
+eq("selfcheck/reset_ws_childadded_cleared", wsvc.ChildAdded:Count(), 0)
+eq("selfcheck/reset_ws_changed_cleared", wsvc.Changed:Count(), 0)
+eq("selfcheck/reset_ws_same_table", w2.game:GetService("Workspace"), wsvc)
+local ok_l1, err_l1 = raises(function() guard_impl.release(nil, "k") end)
+check("selfcheck/guard_release_bad_obj",
+ok_l1 and string.find(err_l1, "guard object must be a table or userdata", 1, true) ~= nil, err_l1)
+local ok_l2, err_l2 = raises(function() guard_impl.release({}, nil) end)
+check("selfcheck/guard_release_nil_key",
+ok_l2 and string.find(err_l2, "guard key must not be nil", 1, true) ~= nil, err_l2)
+local gok = {}
+guard_impl.acquire(gok, "k")
+guard_impl.release(gok, "k")
+eq("selfcheck/guard_release_ok", guard_impl.is_busy(gok, "k"), false)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
