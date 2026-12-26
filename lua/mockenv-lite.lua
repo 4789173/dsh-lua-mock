@@ -1,3 +1,4 @@
+local SILENT = false
 local unpack_ = table.unpack or unpack
 local pack = function(...)
 return { n = select("#", ...), ... }
@@ -58,7 +59,7 @@ local inst_mt = {}
 function inst_mt.__index(self, k)
 local st = STATE[self]
 if st == nil then
-return nil
+error("instance is not initialized", 2)
 end
 if k == "Changed" then
 return st.changed
@@ -103,7 +104,7 @@ if sig ~= nil then
 local _, errs = sig:Fire(v, old)
 report(errs)
 end
-local _, errs = st.changed:Fire(k, v)
+local _, errs = st.changed:Fire(k)
 report(errs)
 end
 function inst_methods:GetPropertyChangedSignal(prop)
@@ -128,7 +129,17 @@ end
 return STATE[self].props.ClassName == class_name
 end
 function inst_methods:Destroy()
-STATE[self].destroyed = true
+local st = STATE[self]
+st.destroyed = true
+st.props.Parent = nil
+for _, sig in pairs(st.signals) do
+for id in pairs(sig._listeners) do
+sig._listeners[id] = nil
+end
+end
+for id in pairs(st.changed._listeners) do
+st.changed._listeners[id] = nil
+end
 return nil
 end
 function inst_methods:IsDestroyed()
@@ -140,11 +151,12 @@ error("opts must be a table", 2)
 end
 opts = opts or {}
 local env = {}
-env.requests = {}
-env.errors = {}
+env.requests = {}   -- { {method, url, request_body, status, body, error}, ... }
+env.errors = {}     -- { {stage, url?, err}, ... }
 env.instances = {}
 env._routes = {}
 env._queue = {}
+env._head = 0       -- 队列读指针（已消费的条数）
 env._gc = {}
 env.on_instance = opts.on_instance
 local shared = {}
@@ -243,26 +255,40 @@ env._queue[#env._queue + 1] = { fn = fn, args = pack(...) }
 return nil
 end
 env.task = { spawn = spawn, defer = spawn }
+local function compact_queue(q, head)
+if head >= #q then
+return {}, 0
+end
+local out = {}
+for i = head + 1, #q do
+out[#out + 1] = q[i]
+end
+return out, 0
+end
 function env:flush(limit)
 if limit == nil then
-limit = #self._queue
+limit = #self._queue - self._head
 end
 if type(limit) ~= "number" or limit < 0 or limit % 1 ~= 0 then
 error("flush limit must be a non-negative integer", 2)
 end
 local ran = 0
-while ran < limit and #self._queue > 0 do
-local item = table.remove(self._queue, 1)
+while ran < limit and self._head < #self._queue do
+self._head = self._head + 1
+local item = self._queue[self._head]
 ran = ran + 1
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
 if not ok then
 self.errors[#self.errors + 1] = { stage = "task", err = err }
 end
 end
+if self._head >= #self._queue or self._head >= 64 then
+self._queue, self._head = compact_queue(self._queue, self._head)
+end
 return ran
 end
 function env:pending()
-return #self._queue
+return #self._queue - self._head
 end
 env.getgenv = function()
 return shared
@@ -291,6 +317,7 @@ self.requests = {}
 self.errors = {}
 self.instances = {}
 self._queue = {}
+self._head = 0
 self._gc = {}
 return self
 end
@@ -362,6 +389,12 @@ end
 M.text = text_impl
 local guard_impl = {}
 local guard_state = setmetatable({}, { __mode = "k" })
+local function guard_check_obj(obj)
+local t = type(obj)
+if t ~= "table" and t ~= "userdata" then
+error("guard object must be a table or userdata, got " .. t, 3)
+end
+end
 local function guard_bucket(obj)
 local b = guard_state[obj]
 if b == nil then
@@ -371,10 +404,12 @@ end
 return b
 end
 function guard_impl.is_busy(obj, key)
+guard_check_obj(obj)
 local b = guard_state[obj]
 return b ~= nil and b[key] == true
 end
 function guard_impl.acquire(obj, key)
+guard_check_obj(obj)
 if guard_impl.is_busy(obj, key) then
 return false
 end
@@ -664,6 +699,21 @@ label.Text = "t"
 eq("changed/first", keys[1], "Name")
 eq("changed/second", keys[2], "Text")
 cconn.Disconnect()
+local cx_seen, cx_extra = 0, "unset"
+local cconn2 = label.Changed:Connect(function(k, extra)
+cx_seen = cx_seen + 1
+cx_extra = extra
+end)
+local cx_all = -1
+local cconn3 = label.Changed:Connect(function(...)
+cx_all = select("#", ...)
+end)
+label.Name = "Renamed2"
+eq("changed/extra_arg_nil", cx_extra, nil)
+eq("changed/one_arg_only", cx_all, 1)
+eq("changed/cx_seen", cx_seen, 1)
+cconn2.Disconnect()
+cconn3.Disconnect()
 local after_err = 0
 label:GetPropertyChangedSignal("Text"):Connect(function() error("listener boom") end)
 label:GetPropertyChangedSignal("Text"):Connect(function() after_err = after_err + 1 end)
@@ -685,13 +735,36 @@ check("inst/non_string_key", (raises(function() label[1] = "x" end)))
 check("inst/new_bad_type", (raises(function() env.Instance.new(123) end)))
 check("inst/new_empty", (raises(function() env.Instance.new("") end)))
 eq("inst/not_destroyed", label:IsDestroyed(), false)
+local folder = env.Instance.new("Folder")
+label.Parent = folder
+local killed = 0
+label.Changed:Connect(function() killed = killed + 1 end)
+label:GetPropertyChangedSignal("Name"):Connect(function() killed = killed + 1 end)
+local text_sig = label:GetPropertyChangedSignal("Text")
+local changed_sig = label.Changed
+local name_sig = label:GetPropertyChangedSignal("Name")
+check("inst/sig_listeners_before", text_sig:Count() > 0 and changed_sig:Count() > 0
+and name_sig:Count() > 0)
 label:Destroy()
 eq("inst/destroyed", label:IsDestroyed(), true)
+eq("inst/parent_nil", label.Parent, nil)
+eq("inst/text_sig_cleared", text_sig:Count(), 0)
+eq("inst/name_sig_cleared", name_sig:Count(), 0)
+eq("inst/changed_cleared", changed_sig:Count(), 0)
+local left = text_sig:Fire("x", "") + changed_sig:Fire("Text") + name_sig:Fire("y", "x")
+eq("inst/cleared_no_fire", left, 0)
+eq("inst/cleared_cb_untouched", killed, 0)
+check("inst/destroy_twice_ok", not (raises(function() label:Destroy() end)))
 local ok_d, err_d = raises(function() label.Text = "nope" end)
 check("inst/set_after_destroy", ok_d and string.find(err_d, "destroyed", 1, true) ~= nil, err_d)
 local extra = env.Instance.new("TextButton")
 eq("inst/button_class", extra.ClassName, "TextButton")
-eq("inst/count", #env.instances, 2)
+eq("inst/count", #env.instances, 3)
+local fake = setmetatable({}, getmetatable(extra))
+local ok_f1, err_f1 = raises(function() fake:Destroy() end)
+check("fake/destroy_not_initialized", ok_f1 and string.find(err_f1, "not initialized", 1, true) ~= nil, err_f1)
+local ok_f2, err_f2 = raises(function() return fake.Text end)
+check("fake/read_not_initialized", ok_f2 and string.find(err_f2, "not initialized", 1, true) ~= nil, err_f2)
 end
 do
 local env = M.new()
@@ -728,10 +801,32 @@ eq("task/flush_zero", env:flush(0), 0)
 check("task/flush_negative", (raises(function() env:flush(-1) end)))
 check("task/flush_float", (raises(function() env:flush(1.5) end)))
 check("task/spawn_non_function", (raises(function() env.task.spawn(1) end)))
+local seq = {}
+for i = 1, 100 do
+env.task.spawn(function(n) seq[#seq + 1] = n end, i)
+end
+eq("task/bulk_pending", env:pending(), 100)
+eq("task/bulk_flush_30", env:flush(30), 30)
+eq("task/bulk_pending_after", env:pending(), 70)
+eq("task/bulk_seq_first", seq[1], 1)
+eq("task/bulk_seq_30", seq[30], 30)
+eq("task/bulk_head", env._head, 30)
+eq("task/bulk_flush_rest", env:flush(), 70)
+eq("task/bulk_seq_last", seq[100], 100)
+eq("task/bulk_empty", env:pending(), 0)
+eq("task/bulk_compacted", env._head, 0)
+eq("task/bulk_seq_count", #seq, 100)
+env.task.spawn(function() end)
+env.task.spawn(function() end)
+env:flush(1)
+eq("task/head_after_partial", env._head, 1)
+eq("task/pending_after_partial", env:pending(), 1)
 env:reset()
 eq("reset/requests", #env.requests, 0)
 eq("reset/errors", #env.errors, 0)
 eq("reset/gc", #env.getgc(), 0)
+eq("reset/head", env._head, 0)
+eq("reset/pending", env:pending(), 0)
 end
 do
 local dict = text_impl.compile({
@@ -761,6 +856,16 @@ local ok3, val = guard_impl.run(obj, "k", function() return 7 end)
 eq("guard/success", ok3, true)
 eq("guard/value", val, 7)
 check("guard/bad_fn", (raises(function() guard_impl.run(obj, "k", 1) end)))
+local ok_n1, err_n1 = raises(function() guard_impl.run(nil, "k", function() end) end)
+check("guard/run_nil_obj_raises", ok_n1 and string.find(err_n1, "guard object", 1, true) ~= nil, err_n1)
+local ok_n2, err_n2 = raises(function() guard_impl.acquire(nil, "k") end)
+check("guard/acquire_nil_obj_raises", ok_n2 and string.find(err_n2, "guard object", 1, true) ~= nil, err_n2)
+local ok_n3, err_n3 = raises(function() guard_impl.acquire(123, "k") end)
+check("guard/acquire_number_obj_raises", ok_n3 and string.find(err_n3, "guard object", 1, true) ~= nil, err_n3)
+local ok_n4, err_n4 = raises(function() guard_impl.acquire("x", "k") end)
+check("guard/acquire_string_obj_raises", ok_n4 and string.find(err_n4, "guard object", 1, true) ~= nil, err_n4)
+check("guard/is_busy_nil_obj_raises", (raises(function() guard_impl.is_busy(nil, "k") end)))
+check("guard/run_bad_obj_leaves_clean", not guard_impl.is_busy(obj, "other"))
 local sch = sched_impl.new({ period = 8 })
 local ticks = {}
 sch:add(function(c) ticks[#ticks + 1] = c end)
@@ -787,6 +892,7 @@ end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
 end
+if not SILENT then
 do
 local ok, r = pcall(M.run_tests)
 if ok and type(r) == "table" then
@@ -798,6 +904,7 @@ print("[mockenv] 全部通过；自己测逻辑: local env = M.new()")
 end
 else
 print("[mockenv] run_tests 出错: " .. tostring(r))
+end
 end
 end
 return M
