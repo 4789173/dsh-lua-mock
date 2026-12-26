@@ -72,6 +72,36 @@ M.new_signal = new_signal
 local STATE = setmetatable({}, { __mode = "k" })
 local inst_methods = {}
 local inst_mt = {}
+local function detach_child(parent, child)
+local pst = STATE[parent]
+if pst == nil then
+return false
+end
+local c = pst.children
+for i = 1, #c do
+if c[i] == child then
+table.remove(c, i)
+return true
+end
+end
+return false
+end
+local function report_signal_errs(env, errs)
+if errs ~= nil then
+for i = 1, #errs do
+env.errors[#env.errors + 1] = { stage = "signal", err = errs[i] }
+end
+end
+end
+local function find_child_direct(inst, name)
+local c = STATE[inst].children
+for i = 1, #c do
+if c[i].Name == name then
+return c[i]
+end
+end
+return nil
+end
 function inst_mt.__index(self, k)
 local st = STATE[self]
 if st == nil then
@@ -79,6 +109,12 @@ error("instance is not initialized", 2)
 end
 if k == "Changed" then
 return st.changed
+end
+if k == "ChildAdded" then
+return st.child_added
+end
+if k == "ChildRemoved" then
+return st.child_removed
 end
 local m = inst_methods[k]
 if m ~= nil then
@@ -103,25 +139,67 @@ end
 if st.destroyed then
 error("attempted to set property on a destroyed instance: " .. k, 2)
 end
+if k == "Parent" then
+if v ~= nil then
+if type(v) ~= "table" or STATE[v] == nil then
+error("Parent must be an Instance or nil, got " .. type(v), 2)
+end
+local vst_probe = STATE[v]
+if vst_probe.destroyed then
+error("attempted to parent to a destroyed instance", 2)
+end
+if v == self then
+error("attempted to set an instance's parent to itself", 2)
+end
+local walk = STATE[v].props.Parent
+while walk ~= nil do
+if walk == self then
+error("attempted to parent an instance to its own descendant", 2)
+end
+walk = STATE[walk].props.Parent
+end
+end
+local old = st.props.Parent
+if old == v then
+return
+end
+if old ~= nil then
+detach_child(old, self)
+end
+st.props.Parent = v
+if v ~= nil then
+local vst = STATE[v]
+vst.children[#vst.children + 1] = self
+end
+if old ~= nil then
+local _, errs_r = STATE[old].child_removed:Fire(self)
+report_signal_errs(st.env, errs_r)
+end
+if v ~= nil then
+local _, errs_a = STATE[v].child_added:Fire(self)
+report_signal_errs(st.env, errs_a)
+end
+local sig = st.signals.Parent
+if sig ~= nil then
+local _, errs_s = sig:Fire(v, old)
+report_signal_errs(st.env, errs_s)
+end
+local _, errs_c = st.changed:Fire("Parent")
+report_signal_errs(st.env, errs_c)
+return
+end
 local old = st.props[k]
 if old == v then
 return
 end
 st.props[k] = v
-local function report(errs)
-if errs ~= nil then
-for i = 1, #errs do
-st.env.errors[#st.env.errors + 1] = { stage = "signal", err = errs[i] }
-end
-end
-end
 local sig = st.signals[k]
 if sig ~= nil then
 local _, errs = sig:Fire(v, old)
-report(errs)
+report_signal_errs(st.env, errs)
 end
 local _, errs = st.changed:Fire(k)
-report(errs)
+report_signal_errs(st.env, errs)
 end
 function inst_methods:GetPropertyChangedSignal(prop)
 if type(prop) ~= "string" or prop == "" then
@@ -146,16 +224,136 @@ return STATE[self].props.ClassName == class_name
 end
 function inst_methods:Destroy()
 local st = STATE[self]
+if st.destroyed then
+return nil
+end
 st.destroyed = true
+local snapshot = {}
+for i = 1, #st.children do
+snapshot[i] = st.children[i]
+end
+for i = 1, #snapshot do
+inst_methods.Destroy(snapshot[i])
+end
+local parent = st.props.Parent
+if parent ~= nil then
+detach_child(parent, self)
 st.props.Parent = nil
+local pst = STATE[parent]
+if pst ~= nil then
+local _, errs = pst.child_removed:Fire(self)
+report_signal_errs(st.env, errs)
+end
+end
 for _, sig in pairs(st.signals) do
 sig:DisconnectAll()
 end
 st.changed:DisconnectAll()
+st.child_added:DisconnectAll()
+st.child_removed:DisconnectAll()
 return nil
 end
 function inst_methods:IsDestroyed()
 return STATE[self].destroyed == true
+end
+function inst_methods:GetChildren()
+local st = STATE[self]
+local out = {}
+for i = 1, #st.children do
+out[i] = st.children[i]
+end
+return out
+end
+function inst_methods:GetDescendants()
+local out = {}
+local function walk(inst)
+local kids = STATE[inst].children
+for i = 1, #kids do
+local c = kids[i]
+out[#out + 1] = c
+walk(c)
+end
+end
+walk(self)
+return out
+end
+function inst_methods:FindFirstChild(name, recursive)
+if type(name) ~= "string" or name == "" then
+error("FindFirstChild expects a non-empty string", 2)
+end
+local found = find_child_direct(self, name)
+if found ~= nil or not recursive then
+return found
+end
+local kids = STATE[self].children
+for i = 1, #kids do
+local r = inst_methods.FindFirstChild(kids[i], name, true)
+if r ~= nil then
+return r
+end
+end
+return nil
+end
+function inst_methods:FindFirstChildOfClass(class_name)
+if type(class_name) ~= "string" or class_name == "" then
+error("FindFirstChildOfClass expects a non-empty string", 2)
+end
+local kids = STATE[self].children
+for i = 1, #kids do
+if kids[i].ClassName == class_name then
+return kids[i]
+end
+end
+return nil
+end
+function inst_methods:WaitForChild(name, timeout)
+if type(name) ~= "string" or name == "" then
+error("WaitForChild expects a non-empty string", 2)
+end
+if timeout ~= nil and (type(timeout) ~= "number" or timeout < 0) then
+error("WaitForChild timeout must be a non-negative number", 2)
+end
+local st = STATE[self]
+local found = find_child_direct(self, name)
+if found ~= nil then
+return found
+end
+st.env:flush()
+found = find_child_direct(self, name)
+if found ~= nil then
+return found
+end
+if timeout ~= nil then
+return nil
+end
+error("WaitForChild: '" .. name .. "' not found (mock 不会挂起等待)", 2)
+end
+function inst_methods:GetFullName()
+local names = {}
+local cur = self
+while cur ~= nil do
+local st = STATE[cur]
+names[#names + 1] = st.props.Name
+cur = st.props.Parent
+end
+local out = {}
+for i = #names, 1, -1 do
+out[#out + 1] = names[i]
+end
+return table.concat(out, ".")
+end
+function inst_methods:IsDescendantOf(ancestor)
+if type(ancestor) ~= "table" or STATE[ancestor] == nil then
+error("IsDescendantOf expects an Instance", 2)
+end
+local cur = STATE[self].props.Parent
+while cur ~= nil do
+if cur == ancestor then
+return true
+end
+cur = STATE[cur].props.Parent
+end
+return false
 end
 function M.new(opts)
 if opts ~= nil and type(opts) ~= "table" then
@@ -171,8 +369,29 @@ env._queue = {}
 env._head = 0       -- 队列读指针（已消费的条数）
 env._gc = {}
 env.on_instance = opts.on_instance
+env.now = 0
+env.tick_base = opts.tick_base or 1700000000
+env._delays = {}    -- { {due, fn, args}, ... } 按 due 升序
+env._keys = {}      -- UserInputService 按键状态
+env.clipboard = nil
+env.clipboard_writes = 0
+env.services = {}
+env._hooks = {}     -- proxy -> 当前生效函数
+env._hook_orig = setmetatable({}, { __mode = "k" }) -- proxy -> 原始函数
 local shared = {}
 env.shared = shared
+local function hookable(fn)
+local proxy
+proxy = function(...)
+local cur = env._hooks[proxy]
+if cur == nil then
+return fn(...)
+end
+return cur(...)
+end
+env._hook_orig[proxy] = fn
+return proxy
+end
 local function dispatch(method, url, body)
 if type(url) ~= "string" or url == "" then
 error("mock_env: url must be a non-empty string", 2)
@@ -219,15 +438,15 @@ self._routes[#self._routes + 1] = { pattern = pattern, handler = handler }
 return #self._routes
 end
 env.game = {
-HttpGet = function(_, u) return (dispatch("GET", u, nil)) end,
-HttpGetAsync = function(_, u) return (dispatch("GET", u, nil)) end,
-HttpPost = function(_, u, b) return (dispatch("POST", u, b)) end,
-HttpPostAsync = function(_, u, b) return (dispatch("POST", u, b)) end,
+HttpGet = hookable(function(_, u) return (dispatch("GET", u, nil)) end),
+HttpGetAsync = hookable(function(_, u) return (dispatch("GET", u, nil)) end),
+HttpPost = hookable(function(_, u, b) return (dispatch("POST", u, b)) end),
+HttpPostAsync = hookable(function(_, u, b) return (dispatch("POST", u, b)) end),
 }
 env.HttpService = {
-GetAsync = function(_, u) return (dispatch("GET", u, nil)) end,
-PostAsync = function(_, u, b) return (dispatch("POST", u, b)) end,
-RequestAsync = function(_, o)
+GetAsync = hookable(function(_, u) return (dispatch("GET", u, nil)) end),
+PostAsync = hookable(function(_, u, b) return (dispatch("POST", u, b)) end),
+RequestAsync = hookable(function(_, o)
 if type(o) ~= "table" then
 error("RequestAsync expects an options table", 2)
 end
@@ -238,27 +457,37 @@ StatusCode = s,
 Body = b,
 Headers = {},
 }
-end,
+end),
 }
 env.Instance = {}
-function env.Instance.new(class_name)
-if type(class_name) ~= "string" or class_name == "" then
-error("Instance.new expects a non-empty class name", 2)
-end
+local function make_instance(class_name, internal)
 local inst = setmetatable({}, inst_mt)
 STATE[inst] = {
 props = { ClassName = class_name, Name = class_name, Text = "", Parent = nil },
 signals = {},
 changed = new_signal(),
+child_added = new_signal(),
+child_removed = new_signal(),
+children = {},
 destroyed = false,
 env = env,
+internal = internal == true,
 }
+if not internal then
 env.instances[#env.instances + 1] = inst
+end
+return inst
+end
+env.Instance.new = hookable(function(class_name)
+if type(class_name) ~= "string" or class_name == "" then
+error("Instance.new expects a non-empty class name", 2)
+end
+local inst = make_instance(class_name, false)
 if env.on_instance ~= nil then
 env.on_instance(inst)
 end
 return inst
-end
+end)
 local function spawn(fn, ...)
 if type(fn) ~= "function" then
 error("task.spawn expects a function", 2)
@@ -305,6 +534,263 @@ end
 env.getgenv = function()
 return shared
 end
+local DIRECT_SERVICES = {
+Players = true,
+Workspace = true,
+ReplicatedStorage = true,
+RunService = true,
+UserInputService = true,
+}
+local service_creators = {}
+service_creators.Workspace = function()
+local ws = make_instance("Workspace", true)
+env.workspace = ws
+return ws
+end
+service_creators.ReplicatedStorage = function()
+return make_instance("ReplicatedStorage", true)
+end
+service_creators.Players = function()
+local svc = {
+_service = "Players",
+PlayerAdded = new_signal(),
+PlayerRemoving = new_signal(),
+}
+local lp = make_instance("Player", true)
+lp.Name = "LocalPlayer"
+lp.UserId = 1
+lp.DisplayName = "LocalPlayer"
+svc.LocalPlayer = lp
+function svc:GetPlayers()
+return { lp }
+end
+function svc:GetPlayerFromCharacter(char)
+local cur = char
+while cur ~= nil do
+if cur == lp then
+return lp
+end
+local st = STATE[cur]
+if st == nil then
+return nil
+end
+cur = st.props.Parent
+end
+return nil
+end
+return svc
+end
+service_creators.RunService = function()
+local svc = {
+_service = "RunService",
+Heartbeat = new_signal(),
+RenderStepped = new_signal(),
+Stepped = new_signal(),
+_bound = {},
+}
+function svc:IsClient()
+return true
+end
+function svc:IsServer()
+return false
+end
+function svc:IsStudio()
+return false
+end
+function svc:IsRunning()
+return true
+end
+function svc:BindToRenderStep(name, prio, fn)
+if type(name) ~= "string" or name == "" then
+error("BindToRenderStep expects a non-empty name", 2)
+end
+if type(fn) ~= "function" then
+error("BindToRenderStep expects a function", 2)
+end
+self._bound[#self._bound + 1] = { name = name, prio = tonumber(prio) or 0, fn = fn }
+return nil
+end
+function svc:UnbindFromRenderStep(name)
+local out = {}
+for i = 1, #self._bound do
+if self._bound[i].name ~= name then
+out[#out + 1] = self._bound[i]
+end
+end
+self._bound = out
+return nil
+end
+return svc
+end
+service_creators.UserInputService = function()
+local svc = {
+_service = "UserInputService",
+InputBegan = new_signal(),
+InputEnded = new_signal(),
+InputChanged = new_signal(),
+MouseEnabled = true,
+TouchEnabled = false,
+KeyboardEnabled = true,
+}
+function svc:IsKeyDown(key)
+return env._keys[key] == true
+end
+function svc:GetFocusedTextBox()
+return nil
+end
+return svc
+end
+function env:get_service(name)
+local svc = self.services[name]
+if svc ~= nil then
+return svc
+end
+local maker = service_creators[name]
+if maker ~= nil then
+svc = maker()
+else
+svc = { _service = name, Name = name, _stub = true }
+end
+self.services[name] = svc
+return svc
+end
+function env:register_service(name, service)
+if type(name) ~= "string" or name == "" then
+error("register_service expects a non-empty string", 2)
+end
+if service == nil then
+error("register_service expects a service object", 2)
+end
+self.services[name] = service
+return service
+end
+function env.game:GetService(name)
+if type(name) ~= "string" or name == "" then
+error("GetService expects a non-empty string", 2)
+end
+return env:get_service(name)
+end
+setmetatable(env.game, {
+__index = function(_, k)
+if type(k) == "string" and DIRECT_SERVICES[k] then
+return env:get_service(k)
+end
+return nil
+end,
+})
+function env:press_key(key, down)
+if key == nil then
+error("press_key expects a key", 2)
+end
+down = down ~= false
+if down then
+env._keys[key] = true
+else
+env._keys[key] = nil
+end
+local svc = env:get_service("UserInputService")
+local input = { KeyCode = key, UserInputType = "Keyboard" }
+local _, errs
+if down then
+_, errs = svc.InputBegan:Fire(input, false)
+else
+_, errs = svc.InputEnded:Fire(input, false)
+end
+report_signal_errs(env, errs)
+return input
+end
+local function insert_delay(due, fn, args)
+local list = env._delays
+local pos = #list + 1
+for i = 1, #list do
+if list[i].due > due then
+pos = i
+break
+end
+end
+table.insert(list, pos, { due = due, fn = fn, args = args })
+end
+local function run_due_delays()
+local list = env._delays
+local ran = 0
+while #list > 0 and list[1].due <= env.now do
+local item = table.remove(list, 1)
+ran = ran + 1
+local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
+if not ok then
+env.errors[#env.errors + 1] = { stage = "task", err = err }
+end
+end
+return ran
+end
+local function task_wait(t)
+if t == nil then
+t = 1 / 60
+end
+if type(t) ~= "number" or t < 0 then
+error("task.wait expects a non-negative number", 2)
+end
+env.now = env.now + t
+run_due_delays()
+env:flush()
+return t
+end
+local function task_delay(t, fn, ...)
+if type(t) ~= "number" or t < 0 then
+error("task.delay expects a non-negative number", 2)
+end
+if type(fn) ~= "function" then
+error("task.delay expects a function", 2)
+end
+insert_delay(env.now + t, fn, pack(...))
+return nil
+end
+local function tick_fn()
+return env.tick_base + env.now
+end
+env.task.wait = hookable(task_wait)
+env.task.delay = hookable(task_delay)
+env.wait = env.task.wait
+env.tick = hookable(tick_fn)
+env.os = {
+time = function()
+return math.floor(env.tick_base + env.now)
+end,
+clock = function()
+return env.now
+end,
+}
+function env:advance(dt)
+if type(dt) ~= "number" or dt < 0 then
+error("advance expects a non-negative number", 2)
+end
+self.now = self.now + dt
+local ran = run_due_delays()
+local rs = self.services.RunService
+if rs ~= nil then
+local _, errs1 = rs.RenderStepped:Fire(dt)
+report_signal_errs(self, errs1)
+if #rs._bound > 0 then
+local steps = {}
+for i = 1, #rs._bound do
+steps[i] = rs._bound[i]
+end
+table.sort(steps, function(a, b)
+return a.prio < b.prio
+end)
+for i = 1, #steps do
+local ok, err = pcall(steps[i].fn, dt)
+if not ok then
+self.errors[#self.errors + 1] = { stage = "signal", err = err }
+end
+end
+end
+local _, errs2 = rs.Heartbeat:Fire(dt)
+report_signal_errs(self, errs2)
+end
+self:flush()
+return ran
+end
 function env:track(obj)
 if type(obj) ~= "table" then
 error("track expects a table", 2)
@@ -317,13 +803,123 @@ end
 self._gc[#self._gc + 1] = obj
 return true
 end
-env.getgc = function()
-local out = {}
-for i = 1, #env._gc do
-out[i] = env._gc[i]
+local function scan_tables(roots)
+local out, seen, queue = {}, {}, {}
+local function push(v)
+if type(v) ~= "table" or seen[v] then
+return
+end
+seen[v] = true
+queue[#queue + 1] = v
+end
+for i = 1, #roots do
+local r = roots[i]
+if type(r) == "table" then
+for _, v in next, r do
+push(v)
+end
+end
+end
+local head = 1
+while head <= #queue and #out < 50000 do
+local t = queue[head]
+head = head + 1
+out[#out + 1] = t
+for k, v in next, t do
+if type(k) == "table" then
+push(k)
+end
+if type(v) == "table" then
+push(v)
+end
+end
 end
 return out
 end
+env.getgc = hookable(function()
+return scan_tables({ env.shared, env.instances, env._gc })
+end)
+function env.hookfunction(target, hook)
+if type(target) ~= "function" then
+error("hookfunction expects a function target", 2)
+end
+if type(hook) ~= "function" then
+error("hookfunction expects a function hook", 2)
+end
+if env._hook_orig[target] == nil then
+error("hookfunction: target is not a hookable mock API function", 2)
+end
+local old = env._hooks[target]
+if old == nil then
+old = env._hook_orig[target]
+end
+env._hooks[target] = hook
+return old
+end
+function env.restorefunction(fn)
+if type(fn) ~= "function" then
+return false
+end
+if env._hook_orig[fn] ~= nil then
+if env._hooks[fn] == nil then
+return false
+end
+env._hooks[fn] = nil
+return true
+end
+for proxy in pairs(env._hook_orig) do
+if env._hooks[proxy] == fn then
+env._hooks[proxy] = nil
+return true
+end
+end
+return false
+end
+function env.getrawmetatable(obj)
+if obj == nil then
+error("getrawmetatable expects an object", 2)
+end
+return getmetatable(obj)
+end
+function env.hookmetamethod(obj, name, hook)
+if obj == nil then
+error("hookmetamethod expects an object", 2)
+end
+if type(name) ~= "string" or name == "" then
+error("hookmetamethod expects a metamethod name", 2)
+end
+if type(hook) ~= "function" then
+error("hookmetamethod expects a function", 2)
+end
+local mt = getmetatable(obj)
+if type(mt) ~= "table" then
+error("hookmetamethod: object has no metatable", 2)
+end
+local old = mt[name]
+mt[name] = hook
+return old
+end
+env.setclipboard = hookable(function(text)
+env.clipboard = text
+env.clipboard_writes = env.clipboard_writes + 1
+return nil
+end)
+env.globals = {
+game = env.game,
+workspace = env:get_service("Workspace"),
+Instance = env.Instance,
+task = env.task,
+wait = env.wait,
+tick = env.tick,
+os = env.os,
+getgenv = env.getgenv,
+getgc = env.getgc,
+hookfunction = env.hookfunction,
+hookmetamethod = env.hookmetamethod,
+getrawmetatable = env.getrawmetatable,
+restorefunction = env.restorefunction,
+setclipboard = env.setclipboard,
+}
 function env:reset()
 self.requests = {}
 self.errors = {}
@@ -331,6 +927,14 @@ self.instances = {}
 self._queue = {}
 self._head = 0
 self._gc = {}
+self._delays = {}
+self._hooks = {}
+self._keys = {}
+self.clipboard = nil
+self.now = 0
+for k in pairs(shared) do
+shared[k] = nil
+end
 return self
 end
 return env
@@ -804,11 +1408,24 @@ local a, b = { name = "a" }, { name = "b" }
 eq("gc/track_first", env:track(a), true)
 eq("gc/track_second", env:track(b), true)
 eq("gc/track_dup_false", env:track(a), false)
+env.shared.untracked = { name = "loose" }
+env.shared.holder = { inner = { name = "deep" } }
+local cnt = {}
 local list = env.getgc()
-eq("gc/len", #list, 2)
-eq("gc/order", list[2].name, "b")
+for i = 1, #list do
+local n = list[i].name
+if n ~= nil then
+cnt[n] = (cnt[n] or 0) + 1
+end
+end
+eq("gc/scan_tracked_a", cnt.a, 1)
+eq("gc/scan_tracked_b", cnt.b, 1)
+eq("gc/scan_untracked", cnt.loose, 1)
+eq("gc/scan_deep", cnt.deep, 1)
+eq("gc/scan_dedup", cnt.a, 1)
+local before = #env.getgc()
 list[1] = nil
-eq("gc/copy_isolated", env.getgc()[1].name, "a")
+eq("gc/copy_isolated", #env.getgc(), before)
 check("gc/track_non_table", (raises(function() env:track("x") end)))
 local order = {}
 env.task.spawn(function(x, y) order[#order + 1] = x .. y end, "a", "b")
@@ -927,6 +1544,228 @@ eq("demo/last_scan_hits", d.last_scan_hits, 1)
 eq("demo/flag_set", d.flag, true)
 eq("demo/pending_zero", d.pending, 0)
 eq("demo/no_errors", d.errors, 0)
+end
+do
+local env = M.new()
+local g = env.game
+local players = g:GetService("Players")
+eq("svc/players_singleton", g:GetService("Players"), players)
+eq("svc/players_direct", g.Players, players)
+local ws = g:GetService("Workspace")
+eq("svc/workspace_direct", g.Workspace, ws)
+eq("svc/workspace_class", ws.ClassName, "Workspace")
+eq("svc/replicated_storage", g:GetService("ReplicatedStorage").ClassName, "ReplicatedStorage")
+local rsvc = g:GetService("RunService")
+check("svc/runservice_is_client", rsvc:IsClient() == true and rsvc:IsServer() == false)
+check("svc/runservice_is_studio", rsvc:IsStudio() == false)
+local uis = g:GetService("UserInputService")
+eq("svc/uis_focused_nil", uis:GetFocusedTextBox(), nil)
+local unk = g:GetService("TweenService")
+check("svc/unknown_stub", unk._stub == true and unk.Name == "TweenService")
+eq("svc/unknown_singleton", g:GetService("TweenService"), unk)
+check("svc/bad_empty", (raises(function() g:GetService("") end)))
+check("svc/bad_type", (raises(function() g:GetService(nil) end)))
+eq("svc/register", env:register_service("Custom", { Name = "Custom" }), g:GetService("Custom"))
+eq("svc/localplayer_name", players.LocalPlayer.Name, "LocalPlayer")
+eq("svc/localplayer_userid", players.LocalPlayer.UserId, 1)
+eq("svc/players_list_len", #players:GetPlayers(), 1)
+eq("svc/players_list_item", players:GetPlayers()[1], players.LocalPlayer)
+eq("svc/player_from_character_nil", players:GetPlayerFromCharacter(nil), nil)
+eq("svc/internal_not_in_instances", #env.instances, 0)
+local began, ended = 0, 0
+uis.InputBegan:Connect(function(input)
+if input.KeyCode == "E" then
+began = began + 1
+end
+end)
+uis.InputEnded:Connect(function(input)
+if input.KeyCode == "E" then
+ended = ended + 1
+end
+end)
+env:press_key("E", true)
+check("uis/key_down", uis:IsKeyDown("E") == true)
+env:press_key("E", false)
+check("uis/key_up", uis:IsKeyDown("E") == false)
+eq("uis/input_began", began, 1)
+eq("uis/input_ended", ended, 1)
+local beats = {}
+rsvc.Heartbeat:Connect(function(dt)
+beats[#beats + 1] = dt
+end)
+env:advance(0.5)
+eq("svc/heartbeat_fired", #beats, 1)
+eq("svc/heartbeat_dt", beats[1], 0.5)
+check("svc/advance_bad_dt", (raises(function() env:advance(-1) end)))
+end
+do
+local env = M.new({ tick_base = 1000 })
+eq("time/tick_start", env.tick(), 1000)
+eq("time/os_time_start", env.os.time(), 1000)
+eq("time/os_clock_start", env.os.clock(), 0)
+local got = {}
+env.task.delay(2, function(x)
+got[#got + 1] = x
+end, "later")
+env.task.spawn(function()
+got[#got + 1] = "queued"
+end)
+eq("time/delay_not_yet", #got, 0)
+eq("time/advance_no_delay", env:advance(1), 0)
+eq("time/advance_flushed", got[1], "queued")
+eq("time/advance_ran_delay", env:advance(1), 1)
+eq("time/delay_arg", got[#got], "later")
+eq("time/tick_after", env.tick(), 1002)
+eq("time/os_time_after", env.os.time(), 1002)
+eq("time/os_clock_after", env.os.clock(), 2)
+eq("time/wait_ret", env.task.wait(0.5), 0.5)
+eq("time/os_clock_wait", env.os.clock(), 2.5)
+eq("time/tick_float", env.tick(), 1002.5)
+local flushed = 0
+env.globals.task.spawn(function()
+flushed = flushed + 1
+end)
+env.globals.wait(0)
+eq("time/wait_flushes", flushed, 1)
+eq("time/wait_alias", env.wait, env.task.wait)
+eq("time/globals_game", env.globals.game, env.game)
+eq("time/globals_workspace", env.globals.workspace, env.game.Workspace)
+check("time/wait_negative", (raises(function() env.task.wait(-1) end)))
+check("time/wait_bad_type", (raises(function() env.task.wait("x") end)))
+check("time/delay_bad_time", (raises(function() env.task.delay("x", function() end) end)))
+check("time/delay_bad_fn", (raises(function() env.task.delay(1, 2) end)))
+eq("time/default_wait", env.task.wait(), 1 / 60)
+end
+do
+local env = M.new()
+local folder = env.Instance.new("Folder")
+local model = env.Instance.new("Model")
+local label = env.Instance.new("TextLabel")
+folder.Name = "Root"
+model.Name = "Model"
+label.Name = "Label"
+label.Parent = model
+model.Parent = folder
+eq("tree/fullname_leaf", label:GetFullName(), "Root.Model.Label")
+eq("tree/fullname_mid", model:GetFullName(), "Root.Model")
+eq("tree/children_count", #folder:GetChildren(), 1)
+eq("tree/child_item", folder:GetChildren()[1], model)
+local desc = model:GetDescendants()
+eq("tree/descendants_count", #desc, 1)
+eq("tree/descendants_item", desc[1], label)
+eq("tree/find_direct", model:FindFirstChild("Label"), label)
+eq("tree/find_missing", model:FindFirstChild("Nope"), nil)
+eq("tree/find_recursive", folder:FindFirstChild("Label", true), label)
+eq("tree/find_not_recursive", folder:FindFirstChild("Label"), nil)
+eq("tree/find_by_class", folder:FindFirstChildOfClass("Model"), model)
+eq("tree/waitforchild_found", model:WaitForChild("Label"), label)
+eq("tree/is_descendant_deep", label:IsDescendantOf(folder), true)
+eq("tree/is_descendant_direct", label:IsDescendantOf(model), true)
+eq("tree/is_not_descendant", folder:IsDescendantOf(label), false)
+local copy = folder:GetChildren()
+copy[1] = nil
+eq("tree/children_copy_isolated", #folder:GetChildren(), 1)
+local added, removed = {}, {}
+folder.ChildAdded:Connect(function(c)
+added[#added + 1] = c.Name
+end)
+folder.ChildRemoved:Connect(function(c)
+removed[#removed + 1] = c.Name
+end)
+local extra = env.Instance.new("Part")
+extra.Name = "Part1"
+extra.Parent = folder
+eq("tree/child_added", added[1], "Part1")
+eq("tree/children_after_add", #folder:GetChildren(), 2)
+extra.Parent = model
+eq("tree/child_removed", removed[1], "Part1")
+eq("tree/moved_child", model:FindFirstChild("Part1"), extra)
+eq("tree/parent_get", extra.Parent, model)
+extra.Parent = nil
+eq("tree/unparented", extra.Parent, nil)
+eq("tree/children_after_unparent", #model:GetChildren(), 1)
+check("tree/parent_bad_type", (raises(function() extra.Parent = "x" end)))
+check("tree/parent_self", (raises(function() extra.Parent = extra end)))
+check("tree/parent_cycle", (raises(function() folder.Parent = label end)))
+check("tree/find_bad_name", (raises(function() folder:FindFirstChild("") end)))
+check("tree/is_descendant_bad_arg", (raises(function() label:IsDescendantOf(nil) end)))
+local ok_w, err_w = raises(function() model:WaitForChild("Ghost") end)
+check("tree/waitforchild_error", ok_w and string.find(err_w, "Ghost", 1, true) ~= nil, err_w)
+eq("tree/waitforchild_timeout", model:WaitForChild("Ghost", 1), nil)
+env.task.spawn(function()
+local late = env.Instance.new("Part")
+late.Name = "Late"
+late.Parent = model
+end)
+eq("tree/waitforchild_after_flush", model:WaitForChild("Late"), model:FindFirstChild("Late"))
+local sub_removed = {}
+folder.ChildRemoved:Connect(function(c)
+sub_removed[#sub_removed + 1] = c.Name
+end)
+folder:Destroy()
+eq("tree/destroy_folder", folder:IsDestroyed(), true)
+eq("tree/destroy_cascade_child", label:IsDestroyed(), true)
+eq("tree/destroy_cascade_parent_nil", label.Parent, nil)
+eq("tree/destroy_parent_child_removed", sub_removed[1], "Model")
+eq("tree/destroy_children_cleared", #model:GetChildren(), 0)
+check("tree/parent_to_destroyed", (raises(function() extra.Parent = folder end)))
+end
+do
+local env = M.new()
+env:route("https://mock.local/x", function()
+return "real"
+end)
+local calls = {}
+local newfn = function(_, url)
+calls[#calls + 1] = url
+return "hooked"
+end
+local orig = env.hookfunction(env.game.HttpGet, newfn)
+eq("hook/returns_original_type", type(orig), "function")
+eq("hook/result", env.game:HttpGet("https://mock.local/x"), "hooked")
+eq("hook/calls", #calls, 1)
+eq("hook/call_url", calls[1], "https://mock.local/x")
+eq("hook/original_not_called", #env.requests, 0)
+eq("hook/restore", env.restorefunction(newfn), true)
+eq("hook/after_restore", env.game:HttpGet("https://mock.local/x"), "real")
+eq("hook/restore_twice", env.restorefunction(newfn), false)
+check("hook/bad_target", (raises(function() env.hookfunction(print, newfn) end)))
+check("hook/bad_hook", (raises(function() env.hookfunction(env.game.HttpGet, 1) end)))
+check("hook/bad_target_type", (raises(function() env.hookfunction(1, newfn) end)))
+local f1 = function()
+return "f1"
+end
+local f2 = function()
+return "f2"
+end
+env.hookfunction(env.tick, f1)
+local prev = env.hookfunction(env.tick, f2)
+eq("hook/chain_prev", prev, f1)
+eq("hook/chain_current", env.tick(), "f2")
+eq("hook/restore_hook_fn", env.restorefunction(f2), true)
+check("hook/chain_restored", type(env.tick()) == "number")
+local obj = setmetatable({}, {
+__index = function()
+return "ok"
+end,
+})
+local old_idx = env.hookmetamethod(obj, "__index", function(_, k)
+return "hooked:" .. tostring(k)
+end)
+eq("hook/mt_old_type", type(old_idx), "function")
+eq("hook/mt_effect", obj.foo, "hooked:foo")
+env.hookmetamethod(obj, "__index", old_idx)
+eq("hook/mt_restored", obj.foo, "ok")
+eq("hook/raw_mt", env.getrawmetatable(obj), getmetatable(obj))
+check("hook/mt_no_mt", (raises(function() env.hookmetamethod({}, "__index", function() end) end)))
+check("hook/mt_bad_name", (raises(function() env.hookmetamethod(obj, 1, function() end) end)))
+check("hook/mt_bad_hook", (raises(function() env.hookmetamethod(obj, "__index", 1) end)))
+env.setclipboard("hello")
+eq("clipboard/value", env.clipboard, "hello")
+eq("clipboard/writes", env.clipboard_writes, 1)
+env:reset()
+eq("clipboard/reset", env.clipboard, nil)
+eq("reset/now", env.now, 0)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
