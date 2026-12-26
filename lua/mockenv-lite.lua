@@ -213,14 +213,46 @@ st.signals[prop] = sig
 end
 return sig
 end
+local CLASS_ANCESTORS = {
+Part = { "BasePart", "PVInstance", "Instance" },
+MeshPart = { "BasePart", "PVInstance", "Instance" },
+WedgePart = { "BasePart", "PVInstance", "Instance" },
+TrussPart = { "BasePart", "PVInstance", "Instance" },
+SpawnLocation = { "BasePart", "PVInstance", "Instance" },
+Folder = { "Instance" },
+Model = { "PVInstance", "Instance" },
+Workspace = { "Model", "PVInstance", "Instance" },
+Player = { "Instance" },
+Script = { "LuaSourceContainer", "Instance" },
+LocalScript = { "LuaSourceContainer", "Instance" },
+ModuleScript = { "LuaSourceContainer", "Instance" },
+ScreenGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+TextLabel = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+TextButton = { "GuiButton", "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+ImageButton = { "GuiButton", "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+TextBox = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+ImageLabel = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+Frame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+ScrollingFrame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+}
 function inst_methods:IsA(class_name)
 if type(class_name) ~= "string" then
 error("IsA expects a string", 2)
 end
-if class_name == "Instance" then
+local cls = STATE[self].props.ClassName
+if class_name == cls or class_name == "Instance" then
 return true
 end
-return STATE[self].props.ClassName == class_name
+local chain = CLASS_ANCESTORS[cls]
+if chain == nil then
+return false
+end
+for i = 1, #chain do
+if chain[i] == class_name then
+return true
+end
+end
+return false
 end
 function inst_methods:Destroy()
 local st = STATE[self]
@@ -363,9 +395,20 @@ if opts ~= nil and type(opts) ~= "table" then
 error("opts must be a table", 2)
 end
 opts = opts or {}
+if opts.gc_limit ~= nil then
+if type(opts.gc_limit) ~= "number" or opts.gc_limit < 1 or opts.gc_limit % 1 ~= 0 then
+error("opts.gc_limit must be a positive integer", 2)
+end
+end
+if opts.on_instance ~= nil and type(opts.on_instance) ~= "function" then
+error("opts.on_instance must be a function", 2)
+end
+if opts.tick_base ~= nil and type(opts.tick_base) ~= "number" then
+error("opts.tick_base must be a number", 2)
+end
 local env = {}
 env.requests = {}   -- { {method, url, request_body, status, body, error}, ... }
-env.errors = {}     -- { {stage, url?, err}, ... }
+env.errors = []     -- { {stage, url?, err}, ... }
 env.instances = {}
 env._routes = {}
 env._queue = {}
@@ -384,6 +427,8 @@ env._hook_orig = setmetatable({}, { __mode = "k" }) -- proxy -> 原始函数
 env._mthooks = {}   -- hookmetamethod 的记录 { mt, name, old }，reset 时倒序还原
 env._flushing = false -- flush 重入护栏（队列任务里再调 task.wait/flush 时不递归）
 env._in_delays = false -- run_due_delays 重入护栏
+env.delay_budget = 10000 -- 单次 run_due_delays 最多执行多少个到期延迟（防自续期死循环）
+env.delays_truncated = false -- 上一次是否因撞 delay_budget 停手（剩余留在队列里）
 env.gc_truncated = false -- 上一次 getgc 是否撞到上限
 env.gc_limit = opts.gc_limit or 50000 -- getgc 最多收多少个表（默认 50000，可调小来测截断）
 local shared = {}
@@ -741,13 +786,17 @@ end
 env._in_delays = true
 local list = env._delays
 local ran = 0
-while #list > 0 and list[1].due <= env.now do
+local budget = env.delay_budget
+while #list > 0 and list[1].due <= env.now and ran < budget do
 local item = table.remove(list, 1)
 ran = ran + 1
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
 if not ok then
 env.errors[#env.errors + 1] = { stage = "task", err = err }
 end
+end
+if #list > 0 and list[1].due <= env.now then
+env.delays_truncated = true
 end
 env._in_delays = false
 return ran
@@ -975,8 +1024,29 @@ self._keys = {}
 self._flushing = false
 self._in_delays = false
 self.gc_truncated = false
+self.delays_truncated = false
 self.clipboard = nil
 self.now = 0
+local svc = self.services
+local function drop_signals(name, fields)
+local s = svc[name]
+if s == nil then
+return
+end
+for i = 1, #fields do
+local sig = s[fields[i]]
+if type(sig) == "table" and type(sig.DisconnectAll) == "function" then
+sig:DisconnectAll()
+end
+end
+end
+drop_signals("Players", { "PlayerAdded", "PlayerRemoving" })
+drop_signals("RunService", { "Heartbeat", "RenderStepped", "Stepped" })
+drop_signals("UserInputService", { "InputBegan", "InputEnded", "InputChanged" })
+local rs = svc.RunService
+if rs ~= nil and rs._bound ~= nil then
+rs._bound = {}
+end
 for i = #self._mthooks, 1, -1 do
 local h = self._mthooks[i]
 h.mt[h.name] = h.old
@@ -1061,6 +1131,11 @@ if t ~= "table" and t ~= "userdata" then
 error("guard object must be a table or userdata, got " .. t, 3)
 end
 end
+local function guard_check_key(key)
+if key == nil then
+error("guard key must not be nil", 3)
+end
+end
 local function guard_bucket(obj)
 local b = guard_state[obj]
 if b == nil then
@@ -1071,11 +1146,13 @@ return b
 end
 function guard_impl.is_busy(obj, key)
 guard_check_obj(obj)
+guard_check_key(key)
 local b = guard_state[obj]
 return b ~= nil and b[key] == true
 end
 function guard_impl.acquire(obj, key)
 guard_check_obj(obj)
+guard_check_key(key)
 if guard_impl.is_busy(obj, key) then
 return false
 end
@@ -1083,6 +1160,7 @@ guard_bucket(obj)[key] = true
 return true
 end
 function guard_impl.release(obj, key)
+guard_check_key(key)
 local b = guard_state[obj]
 if b ~= nil then
 b[key] = nil
@@ -1093,6 +1171,7 @@ end
 end
 function guard_impl.run(obj, key, fn, ...)
 guard_check_obj(obj)
+guard_check_key(key)
 if type(fn) ~= "function" then
 error("fn must be a function", 2)
 end
@@ -2035,6 +2114,120 @@ r.hookfunction(r.Instance.new("Part").IsA, function() end)
 end)
 check("review/hook_not_hookable_instmethod",
 ok_h3 and string.find(err_h3, "not a hookable mock API function", 1, true) ~= nil, err_h3)
+local ia = M.new()
+local ia_part = ia.Instance.new("Part")
+check("review/isa_part_basepart", ia_part:IsA("BasePart") == true)
+check("review/isa_part_pvinstance", ia_part:IsA("PVInstance") == true)
+check("review/isa_part_self", ia_part:IsA("Part") == true)
+check("review/isa_part_instance", ia_part:IsA("Instance") == true)
+check("review/isa_part_not_model", ia_part:IsA("Model") == false)
+local ia_label = ia.Instance.new("TextLabel")
+check("review/isa_label_guiobject", ia_label:IsA("GuiObject") == true)
+check("review/isa_label_guibase2d", ia_label:IsA("GuiBase2d") == true)
+check("review/isa_label_guibase", ia_label:IsA("GuiBase") == true)
+check("review/isa_label_not_basepart", ia_label:IsA("BasePart") == false)
+local ia_btn = ia.Instance.new("TextButton")
+check("review/isa_button_guibutton", ia_btn:IsA("GuiButton") == true)
+local ia_folder = ia.Instance.new("Folder")
+check("review/isa_folder_instance", ia_folder:IsA("Instance") == true)
+check("review/isa_folder_not_model", ia_folder:IsA("Model") == false)
+local ia_model = ia.Instance.new("Model")
+check("review/isa_model_pvinstance", ia_model:IsA("PVInstance") == true)
+check("review/isa_model_not_folder", ia_model:IsA("Folder") == false)
+local ia_ws = ia.game:GetService("Workspace")
+check("review/isa_workspace_model", ia_ws:IsA("Model") == true)
+check("review/isa_workspace_pvinstance", ia_ws:IsA("PVInstance") == true)
+local ia_sg = ia.Instance.new("ScreenGui")
+check("review/isa_screengui_layer", ia_sg:IsA("LayerCollector") == true)
+check("review/isa_screengui_not_guiobject", ia_sg:IsA("GuiObject") == false)
+local ia_unknown = ia.Instance.new("ClickDetector")
+check("review/isa_unknown_self", ia_unknown:IsA("ClickDetector") == true)
+check("review/isa_unknown_instance", ia_unknown:IsA("Instance") == true)
+check("review/isa_unknown_not_basepart", ia_unknown:IsA("BasePart") == false)
+check("review/isa_unknown_not_pvinstance", ia_unknown:IsA("PVInstance") == false)
+local rs0 = r.game:GetService("RunService")
+local uis0 = r.game:GetService("UserInputService")
+local pl0 = r.game:GetService("Players")
+local cb0 = 0
+rs0.Heartbeat:Connect(function() cb0 = cb0 + 1 end)
+rs0.RenderStepped:Connect(function() cb0 = cb0 + 1 end)
+rs0.Stepped:Connect(function() cb0 = cb0 + 1 end)
+rs0:BindToRenderStep("rb", 1, function() cb0 = cb0 + 1 end)
+pl0.PlayerAdded:Connect(function() cb0 = cb0 + 1 end)
+uis0.InputBegan:Connect(function() cb0 = cb0 + 1 end)
+r:advance(0.1)
+eq("review/reset_svc_before_fires", cb0, 4)
+r:reset()
+eq("review/reset_svc_bound_cleared", #rs0._bound, 0)
+eq("review/reset_svc_heartbeat_cleared", rs0.Heartbeat:Count(), 0)
+eq("review/reset_svc_render_cleared", rs0.RenderStepped:Count(), 0)
+eq("review/reset_svc_stepped_cleared", rs0.Stepped:Count(), 0)
+eq("review/reset_svc_playeradded_cleared", pl0.PlayerAdded:Count(), 0)
+eq("review/reset_svc_inputbegan_cleared", uis0.InputBegan:Count(), 0)
+eq("review/reset_svc_same_table", r.game:GetService("RunService"), rs0)
+cb0 = 0
+r:advance(0.1)
+eq("review/reset_svc_no_fire_after", cb0, 0)
+local dg = M.new()
+local dg_inst = dg.Instance.new("Part")
+dg_inst:Destroy()
+eq("review/destroy_stays_in_instances", #dg.instances, 1)
+eq("review/destroy_instances_first", dg.instances[1], dg_inst)
+local dg_list = dg.getgc()
+local dg_seen = false
+for i = 1, #dg_list do
+if dg_list[i] == dg_inst then
+dg_seen = true
+end
+end
+eq("review/destroy_getgc_still_sees_shell", dg_seen, true)
+eq("review/destroy_shell_isdestroyed", dg_inst:IsDestroyed(), true)
+local db = M.new()
+eq("review/delay_budget_default", db.delay_budget, 10000)
+db.delay_budget = 3
+local db_count = 0
+local function db_renew()
+db_count = db_count + 1
+db.task.delay(0, db_renew)
+end
+db.task.delay(0, db_renew)
+eq("review/delay_budget_ran", db:advance(0), 3)
+eq("review/delay_budget_count", db_count, 3)
+eq("review/delay_budget_truncated", db.delays_truncated, true)
+check("review/delay_budget_leftover", #db._delays >= 1 and db._delays[1].due <= db.now)
+eq("review/delay_budget_second", db:advance(0), 3)
+check("review/delay_budget_leftover_still", #db._delays >= 1)
+db:reset()
+eq("review/delay_budget_reset_flag", db.delays_truncated, false)
+local db3 = M.new()
+local db3_count = 0
+local function db3_renew()
+db3_count = db3_count + 1
+db3.task.delay(0, db3_renew)
+end
+db3.task.delay(0, db3_renew)
+db3:advance(0)
+eq("review/delay_budget_default_caps", db3_count, 10000)
+eq("review/delay_budget_default_flag", db3.delays_truncated, true)
+check("review/new_gc_limit_zero", (raises(function() M.new({ gc_limit = 0 }) end)))
+check("review/new_gc_limit_negative", (raises(function() M.new({ gc_limit = -1 }) end)))
+check("review/new_gc_limit_string", (raises(function() M.new({ gc_limit = "x" }) end)))
+check("review/new_gc_limit_float", (raises(function() M.new({ gc_limit = 1.5 }) end)))
+eq("review/new_gc_limit_ok", M.new({ gc_limit = 5 }).gc_limit, 5)
+check("review/new_on_instance_bad", (raises(function() M.new({ on_instance = 1 }) end)))
+check("review/new_tick_base_bad", (raises(function() M.new({ tick_base = "x" }) end)))
+eq("review/new_tick_base_ok", M.new({ tick_base = 123 }).tick_base, 123)
+check("review/new_on_instance_ok", (pcall(function() M.new({ on_instance = function() end }) end)))
+local gobj = {}
+local ok_k1, err_k1 = raises(function() guard_impl.acquire(gobj, nil) end)
+check("review/guard_acquire_nil_key",
+ok_k1 and string.find(err_k1, "guard key must not be nil", 1, true) ~= nil, err_k1)
+local ok_k2, err_k2 = raises(function() guard_impl.is_busy(gobj, nil) end)
+check("review/guard_is_busy_nil_key",
+ok_k2 and string.find(err_k2, "guard key must not be nil", 1, true) ~= nil, err_k2)
+local ok_k3, err_k3 = raises(function() guard_impl.run(gobj, nil, function() end) end)
+check("review/guard_run_nil_key",
+ok_k3 and string.find(err_k3, "guard key must not be nil", 1, true) ~= nil, err_k3)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
