@@ -234,6 +234,11 @@ TextBox = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 ImageLabel = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 Frame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 ScrollingFrame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+LayerCollector = { "GuiBase2d", "GuiBase", "Instance" },
+BillboardGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+SurfaceGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+BackpackItem = { "Instance" },
+Tool = { "BackpackItem", "Instance" },
 }
 function inst_methods:IsA(class_name)
 if type(class_name) ~= "string" then
@@ -342,7 +347,7 @@ function inst_methods:WaitForChild(name, timeout)
 if type(name) ~= "string" or name == "" then
 error("WaitForChild expects a non-empty string", 2)
 end
-if timeout ~= nil and (type(timeout) ~= "number" or timeout < 0) then
+if timeout ~= nil and (type(timeout) ~= "number" or timeout ~= timeout or timeout < 0) then
 error("WaitForChild timeout must be a non-negative number", 2)
 end
 local st = STATE[self]
@@ -427,6 +432,7 @@ env._hook_orig = setmetatable({}, { __mode = "k" }) -- proxy -> 原始函数
 env._mthooks = {}   -- hookmetamethod 的记录 { mt, name, old }，reset 时倒序还原
 env._flushing = false -- flush 重入护栏（队列任务里再调 task.wait/flush 时不递归）
 env._in_delays = false -- run_due_delays 重入护栏
+env._advancing = false -- advance 重入护栏（回调里再调 advance 直接报错）
 env.delay_budget = 10000 -- 单次 run_due_delays 最多执行多少个到期延迟（防自续期死循环）
 env.delays_truncated = false -- 最近一次 run_due_delays 是否因撞 delay_budget 停手（每次进 run_due_delays 先清零）
 env.gc_truncated = false -- 上一次 getgc 是否撞到上限
@@ -565,28 +571,29 @@ end
 return out, 0
 end
 function env:flush(limit)
-if limit == nil then
-limit = #self._queue - self._head
-end
-if type(limit) ~= "number" or limit < 0 or limit % 1 ~= 0 then
+local unlimited = limit == nil
+if not unlimited then
+if type(limit) ~= "number" or limit ~= limit or limit < 0 or limit % 1 ~= 0 then
 error("flush limit must be a non-negative integer", 2)
+end
 end
 if self._flushing then
 return 0
 end
 self._flushing = true
+local q = self._queue
 local ran = 0
-while ran < limit and self._head < #self._queue do
+while (unlimited or ran < limit) and self._queue == q and self._head < #q do
 self._head = self._head + 1
-local item = self._queue[self._head]
+local item = q[self._head]
 ran = ran + 1
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
 if not ok then
 self.errors[#self.errors + 1] = { stage = "task", err = err }
 end
 end
-if self._head >= #self._queue or self._head >= 64 then
-self._queue, self._head = compact_queue(self._queue, self._head)
+if self._queue == q and (self._head >= #q or self._head >= 64) then
+self._queue, self._head = compact_queue(q, self._head)
 end
 self._flushing = false
 return ran
@@ -809,7 +816,7 @@ local function task_wait(t)
 if t == nil then
 t = 1 / 60
 end
-if type(t) ~= "number" or t < 0 then
+if type(t) ~= "number" or t ~= t or t < 0 then
 error("task.wait expects a non-negative number", 2)
 end
 env.now = env.now + t
@@ -818,7 +825,7 @@ env:flush()
 return t
 end
 local function task_delay(t, fn, ...)
-if type(t) ~= "number" or t < 0 then
+if type(t) ~= "number" or t ~= t or t < 0 then
 error("task.delay expects a non-negative number", 2)
 end
 if type(fn) ~= "function" then
@@ -843,9 +850,14 @@ return env.now
 end,
 }
 function env:advance(dt)
-if type(dt) ~= "number" or dt < 0 then
+if type(dt) ~= "number" or dt ~= dt or dt < 0 then
 error("advance expects a non-negative number", 2)
 end
+if self._advancing then
+error("advance cannot be called during advance", 2)
+end
+self._advancing = true
+local ok, res = pcall(function()
 self.now = self.now + dt
 local ran = run_due_delays()
 local rs = self.services.RunService
@@ -864,8 +876,8 @@ end
 return a.seq < b.seq
 end)
 for i = 1, #steps do
-local ok, err = pcall(steps[i].fn, dt)
-if not ok then
+local ok2, err = pcall(steps[i].fn, dt)
+if not ok2 then
 self.errors[#self.errors + 1] = { stage = "signal", err = err }
 end
 end
@@ -877,6 +889,12 @@ report_signal_errs(self, errs2)
 end
 self:flush()
 return ran
+end)
+self._advancing = false
+if not ok then
+error(res, 0)
+end
+return res
 end
 function env:track(obj)
 if type(obj) ~= "table" then
@@ -1025,8 +1043,6 @@ self._gc = {}
 self._delays = {}
 self._hooks = {}
 self._keys = {}
-self._flushing = false
-self._in_delays = false
 self.gc_truncated = false
 self.delays_truncated = false
 self.clipboard = nil
@@ -2316,6 +2332,89 @@ local gok = {}
 guard_impl.acquire(gok, "k")
 guard_impl.release(gok, "k")
 eq("selfcheck/guard_release_ok", guard_impl.is_busy(gok, "k"), false)
+local ia3 = M.new()
+local ia3_tool = ia3.Instance.new("Tool")
+eq("selfcheck3/isa_tool_backpack", ia3_tool:IsA("BackpackItem"), true)
+eq("selfcheck3/isa_tool_instance", ia3_tool:IsA("Instance"), true)
+eq("selfcheck3/isa_tool_part", ia3_tool:IsA("BasePart"), false)
+eq("selfcheck3/isa_backpack_backpack", ia3.Instance.new("BackpackItem"):IsA("BackpackItem"), true)
+local ia3_bg = ia3.Instance.new("BillboardGui")
+eq("selfcheck3/isa_billboard_layer", ia3_bg:IsA("LayerCollector"), true)
+eq("selfcheck3/isa_billboard_base2d", ia3_bg:IsA("GuiBase2d"), true)
+eq("selfcheck3/isa_billboard_guibase", ia3_bg:IsA("GuiBase"), true)
+eq("selfcheck3/isa_billboard_not_guiobject", ia3_bg:IsA("GuiObject"), false)
+local ia3_sg = ia3.Instance.new("SurfaceGui")
+eq("selfcheck3/isa_surface_layer", ia3_sg:IsA("LayerCollector"), true)
+eq("selfcheck3/isa_surface_guibase", ia3_sg:IsA("GuiBase"), true)
+eq("selfcheck3/isa_surface_not_instance_only", ia3_sg:IsA("Instance"), true)
+local f3 = M.new()
+local f3seq = {}
+f3.task.spawn(function()
+f3seq[#f3seq + 1] = "x"
+f3.task.spawn(function() f3seq[#f3seq + 1] = "y" end)
+end)
+eq("selfcheck3/flush_default_drains", f3:flush(), 2)
+eq("selfcheck3/flush_default_pending", f3:pending(), 0)
+eq("selfcheck3/flush_default_seq", table.concat(f3seq, ","), "x,y")
+local ok_nan_f, err_nan_f = raises(function() f3:flush(0 / 0) end)
+check("selfcheck3/flush_nan",
+ok_nan_f and string.find(err_nan_f, "flush limit must be a non-negative integer", 1, true) ~= nil, err_nan_f)
+local f4 = M.new()
+local f4seq = {}
+f4.task.spawn(function()
+f4seq[#f4seq + 1] = "a"
+f4:reset()
+f4seq[#f4seq + 1] = "fl:" .. tostring(f4._flushing)
+f4.task.spawn(function() f4seq[#f4seq + 1] = "inner" end)
+f4.task.wait(0)
+f4seq[#f4seq + 1] = "after"
+end)
+f4.task.spawn(function() f4seq[#f4seq + 1] = "b" end)
+eq("selfcheck3/flush_reset_ran", f4:flush(), 1)
+eq("selfcheck3/flush_reset_seq", table.concat(f4seq, ","), "a,fl:true,after")
+eq("selfcheck3/flush_reset_pending", f4:pending(), 1)
+eq("selfcheck3/flush_reset_flag", f4._flushing, false)
+eq("selfcheck3/flush_reset_next_ran", f4:flush(), 1)
+eq("selfcheck3/flush_reset_next_seq", f4seq[#f4seq], "inner")
+local f5 = M.new()
+local f5flag
+f5.task.delay(0, function()
+f5:reset()
+f5flag = f5._in_delays
+end)
+f5:advance(0)
+eq("selfcheck3/reset_keeps_in_delays", f5flag, true)
+eq("selfcheck3/reset_in_delays_cleared", f5._in_delays, false)
+local a3 = M.new()
+local a3_hb = 0
+local a3_rs = a3.game:GetService("RunService")
+a3_rs.Heartbeat:Connect(function()
+a3_hb = a3_hb + 1
+a3:advance(0)
+end)
+a3:advance(0)
+eq("selfcheck3/advance_nested_hb_once", a3_hb, 1)
+eq("selfcheck3/advance_nested_err_count", #a3.errors, 1)
+eq("selfcheck3/advance_nested_err_stage", a3.errors[1].stage, "signal")
+check("selfcheck3/advance_nested_err_msg",
+string.find(tostring(a3.errors[1].err), "advance cannot be called during advance", 1, true) ~= nil,
+a3.errors[1].err)
+eq("selfcheck3/advance_flag_cleared", a3._advancing, false)
+eq("selfcheck3/advance_usable_after", a3:advance(0), 0)
+local a4 = M.new()
+a4.task.delay(0, function() end)
+a4.delay_budget = "x"
+local ok_a4 = raises(function() a4:advance(0) end)
+check("selfcheck3/advance_budget_raises", ok_a4)
+eq("selfcheck3/advance_budget_flag_cleared", a4._advancing, false)
+a4.delay_budget = 10
+eq("selfcheck3/advance_after_budget_fix", a4:advance(0), 1)
+local n3 = M.new()
+check("selfcheck3/advance_nan", (raises(function() n3:advance(0 / 0) end)))
+check("selfcheck3/wait_nan", (raises(function() n3.task.wait(0 / 0) end)))
+check("selfcheck3/delay_nan", (raises(function() n3.task.delay(0 / 0, function() end) end)))
+check("selfcheck3/waitforchild_timeout_nan",
+(raises(function() n3.Instance.new("Folder"):WaitForChild("x", 0 / 0) end)))
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
