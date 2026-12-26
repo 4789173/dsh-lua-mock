@@ -408,7 +408,7 @@ error("opts.tick_base must be a number", 2)
 end
 local env = {}
 env.requests = {}   -- { {method, url, request_body, status, body, error}, ... }
-env.errors = []     -- { {stage, url?, err}, ... }
+env.errors = {}     -- { {stage, url?, err}, ... }
 env.instances = {}
 env._routes = {}
 env._queue = {}
