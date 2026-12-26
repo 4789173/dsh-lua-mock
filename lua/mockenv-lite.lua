@@ -1881,6 +1881,13 @@ eq("review/gc_truncated_flag", g.gc_truncated, true)
 g:reset()
 eq("review/gc_truncated_after_reset", g.gc_truncated, false)
 eq("review/gc_default_limit", M.new().gc_limit, 50000)
+local gp = M.new()
+local gp_inst = gp.Instance.new("Part")
+gp_inst.Text = "hello"
+local gl = gp.getgc()
+eq("review/gc_only_instance_table", #gl, 1)
+check("review/gc_props_table_absent", gl[1] == gp_inst and rawget(gl[1], "Text") == nil
+and rawget(gl[1], "ClassName") == nil and next(gl[1]) == nil)
 local t = M.new()
 local rs = t.game:GetService("RunService")
 local log = {}
@@ -2013,6 +2020,21 @@ eq("review/reset_hook_cleared", r.game:HttpGet("https://mock.local/r"), "r")
 eq("review/reset_hook_calls", hcalls, 1)
 check("review/reset_hook_orig_kept", r._hook_orig[r.game.HttpGet] ~= nil)
 eq("review/reset_now", r.now, 0)
+local ok_h1, err_h1 = raises(function()
+r.hookfunction(r.game.GetService, function() end)
+end)
+check("review/hook_not_hookable_getservice",
+ok_h1 and string.find(err_h1, "not a hookable mock API function", 1, true) ~= nil, err_h1)
+local ok_h2, err_h2 = raises(function()
+r.hookfunction(r.task.spawn, function() end)
+end)
+check("review/hook_not_hookable_taskspawn",
+ok_h2 and string.find(err_h2, "not a hookable mock API function", 1, true) ~= nil, err_h2)
+local ok_h3, err_h3 = raises(function()
+r.hookfunction(r.Instance.new("Part").IsA, function() end)
+end)
+check("review/hook_not_hookable_instmethod",
+ok_h3 and string.find(err_h3, "not a hookable mock API function", 1, true) ~= nil, err_h3)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
