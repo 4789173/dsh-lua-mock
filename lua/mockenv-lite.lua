@@ -70,6 +70,12 @@ return sig
 end
 M.new_signal = new_signal
 local STATE = setmetatable({}, { __mode = "k" })
+local function same_value(a, b)
+if a == b then
+return true
+end
+return a ~= a and b ~= b
+end
 local inst_methods = {}
 local inst_mt = {}
 local function detach_child(parent, child)
@@ -116,6 +122,9 @@ end
 if k == "ChildRemoved" then
 return st.child_removed
 end
+if k == "AttributeChanged" then
+return st.attr_changed
+end
 local m = inst_methods[k]
 if m ~= nil then
 return m
@@ -126,8 +135,11 @@ function inst_mt.__newindex(self, k, v)
 if type(k) ~= "string" then
 error("instance property key must be a string", 2)
 end
-if k == "Changed" then
-error("Changed is read-only", 2)
+if k == "Changed" or k == "ChildAdded" or k == "ChildRemoved" or k == "AttributeChanged" then
+error(k .. " is read-only", 2)
+end
+if k == "ClassName" then
+error("ClassName is read-only", 2)
 end
 if string.sub(k, 1, 1) == "_" then
 error("internal key is read-only: " .. k, 2)
@@ -139,6 +151,12 @@ end
 if st.destroyed then
 error("attempted to set property on a destroyed instance: " .. k, 2)
 end
+if k == "Name" and type(v) ~= "string" then
+error("Name must be a string, got " .. type(v), 2)
+end
+if k ~= "Parent" and v == nil then
+error("cannot assign nil to property " .. k, 2)
+end
 if k == "Parent" then
 if v ~= nil then
 if type(v) ~= "table" or STATE[v] == nil then
@@ -147,6 +165,9 @@ end
 local vst_probe = STATE[v]
 if vst_probe.destroyed then
 error("attempted to parent to a destroyed instance", 2)
+end
+if vst_probe.env ~= st.env then
+error("cannot parent an instance from another mock environment", 2)
 end
 if v == self then
 error("attempted to set an instance's parent to itself", 2)
@@ -189,7 +210,7 @@ report_signal_errs(st.env, errs_c)
 return
 end
 local old = st.props[k]
-if old == v then
+if same_value(old, v) then
 return
 end
 st.props[k] = v
@@ -213,20 +234,127 @@ st.signals[prop] = sig
 end
 return sig
 end
+local function check_attr_name(name, fname)
+if type(name) ~= "string" or name == "" then
+error(fname .. " expects a non-empty attribute name", 3)
+end
+end
+function inst_methods:SetAttribute(name, value)
+check_attr_name(name, "SetAttribute")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+if st.destroyed then
+error("attempted to set attribute on a destroyed instance: " .. name, 2)
+end
+if value ~= nil and type(value) ~= "string" and type(value) ~= "number" and type(value) ~= "boolean" then
+error("attribute value must be a string, number, boolean, or nil, got " .. type(value), 2)
+end
+local old = st.attrs[name]
+if same_value(old, value) then
+return nil
+end
+st.attrs[name] = value
+local sig = st.attr_signals[name]
+if sig ~= nil then
+local _, errs = sig:Fire()
+report_signal_errs(st.env, errs)
+end
+local _, errs = st.attr_changed:Fire(name, value)
+report_signal_errs(st.env, errs)
+return nil
+end
+function inst_methods:GetAttribute(name)
+check_attr_name(name, "GetAttribute")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+return st.attrs[name]
+end
+function inst_methods:GetAttributes()
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+local out = {}
+for k, v in pairs(st.attrs) do
+out[k] = v
+end
+return out
+end
+function inst_methods:GetAttributeChangedSignal(name)
+check_attr_name(name, "GetAttributeChangedSignal")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+local sig = st.attr_signals[name]
+if sig == nil then
+sig = new_signal()
+st.attr_signals[name] = sig
+end
+return sig
+end
+function inst_methods:Clone()
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+if st.destroyed then
+error("cannot clone a destroyed instance", 2)
+end
+local env = st.env
+local copy = env.Instance.new(st.props.ClassName)
+local cst = STATE[copy]
+if cst == nil then
+error("Clone: Instance.new returned a non-instance", 2)
+end
+for k, v in pairs(st.props) do
+if k ~= "ClassName" and k ~= "Parent" then
+cst.props[k] = v
+end
+end
+for k, v in pairs(st.attrs) do
+cst.attrs[k] = v
+end
+for i = 1, #st.children do
+local child_copy = inst_methods.Clone(st.children[i])
+local ccst = STATE[child_copy]
+ccst.props.Parent = copy
+cst.children[#cst.children + 1] = child_copy
+end
+return copy
+end
 local CLASS_ANCESTORS = {
+PVInstance = { "Instance" },
+BasePart = { "PVInstance", "Instance" },
 Part = { "BasePart", "PVInstance", "Instance" },
 MeshPart = { "BasePart", "PVInstance", "Instance" },
 WedgePart = { "BasePart", "PVInstance", "Instance" },
+CornerWedgePart = { "BasePart", "PVInstance", "Instance" },
 TrussPart = { "BasePart", "PVInstance", "Instance" },
+UnionOperation = { "BasePart", "PVInstance", "Instance" },
 SpawnLocation = { "BasePart", "PVInstance", "Instance" },
+Seat = { "BasePart", "PVInstance", "Instance" },
+VehicleSeat = { "BasePart", "PVInstance", "Instance" },
 Folder = { "Instance" },
 Model = { "PVInstance", "Instance" },
 Workspace = { "Model", "PVInstance", "Instance" },
 Player = { "Instance" },
+LuaSourceContainer = { "Instance" },
 Script = { "LuaSourceContainer", "Instance" },
 LocalScript = { "LuaSourceContainer", "Instance" },
 ModuleScript = { "LuaSourceContainer", "Instance" },
+GuiBase = { "Instance" },
+GuiBase2d = { "GuiBase", "Instance" },
+GuiObject = { "GuiBase2d", "GuiBase", "Instance" },
+GuiButton = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
+LayerCollector = { "GuiBase2d", "GuiBase", "Instance" },
 ScreenGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+BillboardGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+SurfaceGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
 TextLabel = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 TextButton = { "GuiButton", "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 ImageButton = { "GuiButton", "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
@@ -234,9 +362,9 @@ TextBox = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 ImageLabel = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 Frame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
 ScrollingFrame = { "GuiObject", "GuiBase2d", "GuiBase", "Instance" },
-LayerCollector = { "GuiBase2d", "GuiBase", "Instance" },
-BillboardGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
-SurfaceGui = { "LayerCollector", "GuiBase2d", "GuiBase", "Instance" },
+Clothing = { "Instance" },
+Shirt = { "Clothing", "Instance" },
+Pants = { "Clothing", "Instance" },
 BackpackItem = { "Instance" },
 Tool = { "BackpackItem", "Instance" },
 }
@@ -285,9 +413,13 @@ end
 for _, sig in pairs(st.signals) do
 sig:DisconnectAll()
 end
+for _, sig in pairs(st.attr_signals) do
+sig:DisconnectAll()
+end
 st.changed:DisconnectAll()
 st.child_added:DisconnectAll()
 st.child_removed:DisconnectAll()
+st.attr_changed:DisconnectAll()
 return nil
 end
 function inst_methods:IsDestroyed()
@@ -318,6 +450,9 @@ function inst_methods:FindFirstChild(name, recursive)
 if type(name) ~= "string" or name == "" then
 error("FindFirstChild expects a non-empty string", 2)
 end
+if recursive ~= nil and type(recursive) ~= "boolean" then
+error("FindFirstChild recursive must be a boolean", 2)
+end
 local found = find_child_direct(self, name)
 if found ~= nil or not recursive then
 return found
@@ -343,12 +478,36 @@ end
 end
 return nil
 end
+function inst_methods:FindFirstChildWhichIsA(class_name, recursive)
+if type(class_name) ~= "string" or class_name == "" then
+error("FindFirstChildWhichIsA expects a non-empty string", 2)
+end
+if recursive ~= nil and type(recursive) ~= "boolean" then
+error("FindFirstChildWhichIsA recursive must be a boolean", 2)
+end
+local kids = STATE[self].children
+for i = 1, #kids do
+if inst_methods.IsA(kids[i], class_name) then
+return kids[i]
+end
+end
+if recursive then
+for i = 1, #kids do
+local r = inst_methods.FindFirstChildWhichIsA(kids[i], class_name, true)
+if r ~= nil then
+return r
+end
+end
+end
+return nil
+end
 function inst_methods:WaitForChild(name, timeout)
 if type(name) ~= "string" or name == "" then
 error("WaitForChild expects a non-empty string", 2)
 end
-if timeout ~= nil and (type(timeout) ~= "number" or timeout ~= timeout or timeout < 0) then
-error("WaitForChild timeout must be a non-negative number", 2)
+if timeout ~= nil and (type(timeout) ~= "number" or timeout ~= timeout or timeout < 0
+or timeout == math.huge) then
+error("WaitForChild timeout must be a finite non-negative number", 2)
 end
 local st = STATE[self]
 if st == nil then
@@ -408,8 +567,9 @@ end
 if opts.on_instance ~= nil and type(opts.on_instance) ~= "function" then
 error("opts.on_instance must be a function", 2)
 end
-if opts.tick_base ~= nil and type(opts.tick_base) ~= "number" then
-error("opts.tick_base must be a number", 2)
+if opts.tick_base ~= nil and (type(opts.tick_base) ~= "number" or opts.tick_base ~= opts.tick_base
+or opts.tick_base == math.huge or opts.tick_base == -math.huge) then
+error("opts.tick_base must be a finite number", 2)
 end
 local env = {}
 env.requests = {}   -- { {method, url, request_body, status, body, error}, ... }
@@ -435,6 +595,8 @@ env._in_delays = false -- run_due_delays 重入护栏
 env._advancing = false -- advance 重入护栏（回调里再调 advance 直接报错）
 env.delay_budget = 10000 -- 单次 run_due_delays 最多执行多少个到期延迟（防自续期死循环）
 env.delays_truncated = false -- 最近一次 run_due_delays 是否因撞 delay_budget 停手（每次进 run_due_delays 先清零）
+env.flush_budget = 10000 -- 不带 limit 的 flush 最多跑多少个任务（防自续期 spawn 把 flush 卡死）
+env.flush_truncated = false -- 最近一次 flush 是否撞 flush_budget 停手（显式 limit 的 flush 一律置 false）
 env.gc_truncated = false -- 上一次 getgc 是否撞到上限
 env.gc_limit = opts.gc_limit or 50000 -- getgc 最多收多少个表（默认 50000，可调小来测截断）
 local shared = {}
@@ -532,6 +694,9 @@ signals = {},
 changed = new_signal(),
 child_added = new_signal(),
 child_removed = new_signal(),
+attrs = {},
+attr_changed = new_signal(),
+attr_signals = {},
 children = {},
 destroyed = false,
 env = env,
@@ -580,10 +745,19 @@ end
 if self._flushing then
 return 0
 end
+local cap
+if unlimited then
+cap = self.flush_budget
+if type(cap) ~= "number" or cap ~= cap or cap < 0 or cap % 1 ~= 0 then
+error("flush_budget must be a non-negative integer", 2)
+end
+else
+cap = limit
+end
 self._flushing = true
 local q = self._queue
 local ran = 0
-while (unlimited or ran < limit) and self._queue == q and self._head < #q do
+while ran < cap and self._queue == q and self._head < #q do
 self._head = self._head + 1
 local item = q[self._head]
 ran = ran + 1
@@ -592,6 +766,7 @@ if not ok then
 self.errors[#self.errors + 1] = { stage = "task", err = err }
 end
 end
+self.flush_truncated = unlimited and self._queue == q and self._head < #q and ran >= cap
 if self._queue == q and (self._head >= #q or self._head >= 64) then
 self._queue, self._head = compact_queue(q, self._head)
 end
@@ -677,16 +852,22 @@ end
 if type(fn) ~= "function" then
 error("BindToRenderStep expects a function", 2)
 end
+if type(prio) ~= "number" or prio ~= prio or prio == math.huge or prio == -math.huge then
+error("BindToRenderStep expects a finite number priority", 2)
+end
 self._bind_seq = (self._bind_seq or 0) + 1
 self._bound[#self._bound + 1] = {
 name = name,
-prio = tonumber(prio) or 0,
+prio = prio,
 fn = fn,
 seq = self._bind_seq, -- 同 prio 时按绑定顺序排（table.sort 本身不稳定）
 }
 return nil
 end
 function svc:UnbindFromRenderStep(name)
+if type(name) ~= "string" or name == "" then
+error("UnbindFromRenderStep expects a non-empty name", 2)
+end
 local out = {}
 for i = 1, #self._bound do
 if self._bound[i].name ~= name then
@@ -717,6 +898,9 @@ end
 return svc
 end
 function env:get_service(name)
+if type(name) ~= "string" or name == "" then
+error("get_service expects a non-empty string", 2)
+end
 local svc = self.services[name]
 if svc ~= nil then
 return svc
@@ -734,7 +918,7 @@ function env:register_service(name, service)
 if type(name) ~= "string" or name == "" then
 error("register_service expects a non-empty string", 2)
 end
-if service == nil then
+if type(service) ~= "table" then
 error("register_service expects a service object", 2)
 end
 self.services[name] = service
@@ -755,8 +939,11 @@ return nil
 end,
 })
 function env:press_key(key, down)
-if key == nil then
-error("press_key expects a key", 2)
+if type(key) ~= "string" or key == "" then
+error("press_key expects a non-empty key name", 2)
+end
+if down ~= nil and type(down) ~= "boolean" then
+error("press_key down must be a boolean", 2)
 end
 down = down ~= false
 if down then
@@ -816,8 +1003,8 @@ local function task_wait(t)
 if t == nil then
 t = 1 / 60
 end
-if type(t) ~= "number" or t ~= t or t < 0 then
-error("task.wait expects a non-negative number", 2)
+if type(t) ~= "number" or t ~= t or t < 0 or t == math.huge then
+error("task.wait expects a finite non-negative number", 2)
 end
 env.now = env.now + t
 run_due_delays()
@@ -825,8 +1012,8 @@ env:flush()
 return t
 end
 local function task_delay(t, fn, ...)
-if type(t) ~= "number" or t ~= t or t < 0 then
-error("task.delay expects a non-negative number", 2)
+if type(t) ~= "number" or t ~= t or t < 0 or t == math.huge then
+error("task.delay expects a finite non-negative number", 2)
 end
 if type(fn) ~= "function" then
 error("task.delay expects a function", 2)
@@ -850,8 +1037,8 @@ return env.now
 end,
 }
 function env:advance(dt)
-if type(dt) ~= "number" or dt ~= dt or dt < 0 then
-error("advance expects a non-negative number", 2)
+if type(dt) ~= "number" or dt ~= dt or dt < 0 or dt == math.huge then
+error("advance expects a finite non-negative number", 2)
 end
 if self._advancing then
 error("advance cannot be called during advance", 2)
@@ -979,13 +1166,14 @@ end
 env._hooks[fn] = nil
 return true
 end
+local restored = false
 for proxy in pairs(env._hook_orig) do
 if env._hooks[proxy] == fn then
 env._hooks[proxy] = nil
-return true
+restored = true
 end
 end
-return false
+return restored
 end
 function env.getrawmetatable(obj)
 if obj == nil then
@@ -1013,10 +1201,29 @@ env._mthooks[#env._mthooks + 1] = { mt = mt, name = name, old = old }
 return old
 end
 env.setclipboard = hookable(function(text)
+if type(text) ~= "string" then
+error("setclipboard expects a string", 2)
+end
 env.clipboard = text
 env.clipboard_writes = env.clipboard_writes + 1
 return nil
 end)
+local function typeof_fn(v)
+if type(v) == "table" and STATE[v] ~= nil then
+return "Instance"
+end
+return type(v)
+end
+env.warnings = {}
+local function warn_fn(...)
+local n = select("#", ...)
+local parts = {}
+for i = 1, n do
+parts[i] = tostring((select(i, ...)))
+end
+env.warnings[#env.warnings + 1] = parts
+return nil
+end
 env.globals = {
 game = env.game,
 workspace = env:get_service("Workspace"),
@@ -1025,6 +1232,11 @@ task = env.task,
 wait = env.wait,
 tick = env.tick,
 os = env.os,
+shared = shared,
+spawn = env.task.spawn,
+delay = env.task.delay,
+typeof = typeof_fn,
+warn = warn_fn,
 getgenv = env.getgenv,
 getgc = env.getgc,
 hookfunction = env.hookfunction,
@@ -1032,6 +1244,28 @@ hookmetamethod = env.hookmetamethod,
 getrawmetatable = env.getrawmetatable,
 restorefunction = env.restorefunction,
 setclipboard = env.setclipboard,
+print = print,
+string = string,
+table = table,
+math = math,
+pairs = pairs,
+ipairs = ipairs,
+next = next,
+select = select,
+type = type,
+tostring = tostring,
+tonumber = tonumber,
+pcall = pcall,
+xpcall = xpcall,
+error = error,
+assert = assert,
+unpack = unpack_,
+setmetatable = setmetatable,
+getmetatable = getmetatable,
+rawget = rawget,
+rawset = rawset,
+rawequal = rawequal,
+collectgarbage = collectgarbage,
 }
 function env:reset()
 self.requests = {}
@@ -1045,6 +1279,8 @@ self._hooks = {}
 self._keys = {}
 self.gc_truncated = false
 self.delays_truncated = false
+self.flush_truncated = false
+self.warnings = {}
 self.clipboard = nil
 self.now = 0
 local function clear_signal(sig)
@@ -1063,10 +1299,28 @@ end
 clear_signal(st.changed)
 clear_signal(st.child_added)
 clear_signal(st.child_removed)
+clear_signal(st.attr_changed)
+for _, sig in pairs(st.attr_signals) do
+clear_signal(sig)
+end
+end
+local function clear_instance_children(inst)
+local st = STATE[inst]
+if st == nil then
+return
+end
+for i = 1, #st.children do
+local c = STATE[st.children[i]]
+if c ~= nil then
+c.props.Parent = nil
+end
+end
+st.children = {}
 end
 for _, svc in pairs(self.services) do
 if type(svc) == "table" then
 if STATE[svc] ~= nil then
+clear_instance_children(svc)
 clear_instance_signals(svc)
 else
 for _, v in pairs(svc) do
@@ -1237,6 +1491,9 @@ local sched_impl = {}
 local Scheduler = {}
 Scheduler.__index = Scheduler
 function sched_impl.new(opts)
+if opts ~= nil and type(opts) ~= "table" then
+error("opts must be a table", 2)
+end
 opts = opts or {}
 local period = opts.period or 8
 if type(period) ~= "number" or period < 1 or period % 1 ~= 0 then
@@ -2415,6 +2672,492 @@ check("selfcheck3/wait_nan", (raises(function() n3.task.wait(0 / 0) end)))
 check("selfcheck3/delay_nan", (raises(function() n3.task.delay(0 / 0, function() end) end)))
 check("selfcheck3/waitforchild_timeout_nan",
 (raises(function() n3.Instance.new("Folder"):WaitForChild("x", 0 / 0) end)))
+end
+do
+local env = M.new()
+local p4 = env.Instance.new("Part")
+p4.Name = "P4"
+local ro_ca, ro_ca_e = raises(function() p4.ChildAdded = 1 end)
+check("selfcheck4/readonly_childadded",
+ro_ca and string.find(ro_ca_e, "ChildAdded is read-only", 1, true) ~= nil, ro_ca_e)
+local ro_cr, ro_cr_e = raises(function() p4.ChildRemoved = 1 end)
+check("selfcheck4/readonly_childremoved",
+ro_cr and string.find(ro_cr_e, "ChildRemoved is read-only", 1, true) ~= nil, ro_cr_e)
+local ro_ac, ro_ac_e = raises(function() p4.AttributeChanged = 1 end)
+check("selfcheck4/readonly_attributechanged",
+ro_ac and string.find(ro_ac_e, "AttributeChanged is read-only", 1, true) ~= nil, ro_ac_e)
+local ro_cn, ro_cn_e = raises(function() p4.ClassName = "Model" end)
+check("selfcheck4/readonly_classname",
+ro_cn and string.find(ro_cn_e, "ClassName is read-only", 1, true) ~= nil, ro_cn_e)
+eq("selfcheck4/classname_intact", p4.ClassName, "Part")
+check("selfcheck4/classname_isa_intact", p4:IsA("Part") and not p4:IsA("Model"))
+local nm_bad, nm_bad_e = raises(function() p4.Name = 5 end)
+check("selfcheck4/name_number_rejected",
+nm_bad and string.find(nm_bad_e, "Name must be a string", 1, true) ~= nil, nm_bad_e)
+local nm_nil, nm_nil_e = raises(function() p4.Name = nil end)
+check("selfcheck4/name_nil_rejected",
+nm_nil and string.find(nm_nil_e, "Name must be a string", 1, true) ~= nil, nm_nil_e)
+eq("selfcheck4/name_intact", p4.Name, "P4")
+p4.Name = "Renamed"
+eq("selfcheck4/name_ok", p4.Name, "Renamed")
+local env_b = M.new()
+local fa = env.Instance.new("Folder")
+local fb = env_b.Instance.new("Folder")
+local xp, xp_e = raises(function() fa.Parent = fb end)
+check("selfcheck4/cross_env_parent_rejected",
+xp and string.find(xp_e, "another mock environment", 1, true) ~= nil, xp_e)
+eq("selfcheck4/cross_env_parent_unchanged", fa.Parent, nil)
+eq("selfcheck4/cross_env_parent_children", #fb:GetChildren(), 0)
+local rec_ok, rec_e = raises(function() fa:FindFirstChild("x", "yes") end)
+check("selfcheck4/ffc_recursive_type",
+rec_ok and string.find(rec_e, "recursive must be a boolean", 1, true) ~= nil, rec_e)
+eq("selfcheck4/ffc_recursive_nil_ok", fa:FindFirstChild("x"), nil)
+eq("selfcheck4/ffc_recursive_bool_ok", fa:FindFirstChild("x", true), nil)
+check("selfcheck4/isa_basepart",
+env.Instance.new("Part"):IsA("BasePart") and env.Instance.new("MeshPart"):IsA("BasePart"))
+check("selfcheck4/isa_pvinstance",
+env.Instance.new("Model"):IsA("PVInstance") and env.Instance.new("Part"):IsA("PVInstance"))
+check("selfcheck4/isa_seat",
+env.Instance.new("Seat"):IsA("BasePart") and env.Instance.new("VehicleSeat"):IsA("BasePart"))
+check("selfcheck4/isa_union_and_corner",
+env.Instance.new("UnionOperation"):IsA("BasePart") and env.Instance.new("CornerWedgePart"):IsA("BasePart"))
+check("selfcheck4/isa_gui_chain",
+env.Instance.new("TextButton"):IsA("GuiButton") and env.Instance.new("TextButton"):IsA("GuiObject")
+and env.Instance.new("TextButton"):IsA("GuiBase2d") and env.Instance.new("Frame"):IsA("GuiBase")
+and env.Instance.new("ScreenGui"):IsA("LayerCollector"))
+check("selfcheck4/isa_script_chain",
+env.Instance.new("LocalScript"):IsA("LuaSourceContainer")
+and env.Instance.new("Script"):IsA("LuaSourceContainer")
+and env.Instance.new("ModuleScript"):IsA("LuaSourceContainer"))
+check("selfcheck4/isa_clothing",
+env.Instance.new("Shirt"):IsA("Clothing") and env.Instance.new("Pants"):IsA("Clothing")
+and not env.Instance.new("Shirt"):IsA("Pants"))
+local w4 = env.Instance.new("Folder")
+local m4 = env.Instance.new("Model")
+local part4 = env.Instance.new("Part")
+part4.Name = "Deep"
+part4.Parent = m4
+m4.Parent = w4
+check("selfcheck4/wia_direct", w4:FindFirstChildWhichIsA("Model") == m4)
+eq("selfcheck4/wia_no_recursive", w4:FindFirstChildWhichIsA("BasePart"), nil)
+check("selfcheck4/wia_recursive", w4:FindFirstChildWhichIsA("BasePart", true) == part4)
+check("selfcheck4/wia_instance_class", w4:FindFirstChildWhichIsA("Instance") == m4)
+local wia_bad, wia_bad_e = raises(function() w4:FindFirstChildWhichIsA("Part", 1) end)
+check("selfcheck4/wia_bad_recursive",
+wia_bad and string.find(wia_bad_e, "recursive must be a boolean", 1, true) ~= nil, wia_bad_e)
+check("selfcheck4/wia_empty_name", (raises(function() w4:FindFirstChildWhichIsA("") end)))
+local a4 = env.Instance.new("Part")
+a4.Name = "AttrPart"
+local fired4 = {}
+local conn_ac = a4.AttributeChanged:Connect(function(n, v)
+fired4[#fired4 + 1] = { n = n, v = v }
+end)
+local fired_speed = 0
+local conn_as = a4:GetAttributeChangedSignal("Speed"):Connect(function()
+fired_speed = fired_speed + 1
+end)
+eq("selfcheck4/attr_default_nil", a4:GetAttribute("Speed"), nil)
+a4:SetAttribute("Speed", 12)
+eq("selfcheck4/attr_get", a4:GetAttribute("Speed"), 12)
+eq("selfcheck4/attr_changed_count", #fired4, 1)
+eq("selfcheck4/attr_changed_name", fired4[1].n, "Speed")
+eq("selfcheck4/attr_changed_value", fired4[1].v, 12)
+eq("selfcheck4/attr_signal_count", fired_speed, 1)
+a4:SetAttribute("Speed", 12)
+eq("selfcheck4/attr_same_no_fire", #fired4, 1)
+a4:SetAttribute("Label", "hi")
+eq("selfcheck4/attr_other_fire", #fired4, 2)
+eq("selfcheck4/attr_speed_signal_unchanged", fired_speed, 1)
+a4:SetAttribute("On", true)
+eq("selfcheck4/attr_bool", a4:GetAttribute("On"), true)
+local snap4 = a4:GetAttributes()
+eq("selfcheck4/attr_snapshot_speed", snap4.Speed, 12)
+eq("selfcheck4/attr_snapshot_label", snap4.Label, "hi")
+local snap_n = 0
+for _ in pairs(snap4) do
+snap_n = snap_n + 1
+end
+eq("selfcheck4/attr_snapshot_count", snap_n, 3)
+snap4.Speed = 99
+eq("selfcheck4/attr_snapshot_independent", a4:GetAttribute("Speed"), 12)
+a4:SetAttribute("Speed", nil)
+eq("selfcheck4/attr_nil_removes", a4:GetAttribute("Speed"), nil)
+eq("selfcheck4/attr_nil_fire", #fired4, 4)
+eq("selfcheck4/attr_nil_signal", fired_speed, 2)
+local an_bad, an_bad_e = raises(function() a4:SetAttribute("", 1) end)
+check("selfcheck4/attr_empty_name",
+an_bad and string.find(an_bad_e, "attribute name", 1, true) ~= nil, an_bad_e)
+local av_bad, av_bad_e = raises(function() a4:SetAttribute("Tbl", {}) end)
+check("selfcheck4/attr_bad_value",
+av_bad and string.find(av_bad_e, "attribute value must be", 1, true) ~= nil, av_bad_e)
+eq("selfcheck4/attr_bad_value_not_set", a4:GetAttribute("Tbl"), nil)
+check("selfcheck4/attr_get_empty_name", (raises(function() a4:GetAttribute("") end)))
+check("selfcheck4/attr_signal_empty_name", (raises(function() a4:GetAttributeChangedSignal("") end)))
+check("selfcheck4/attr_signal_returns_signal",
+type(a4:GetAttributeChangedSignal("Speed").Connect) == "function")
+a4:Destroy()
+eq("selfcheck4/attr_conn_after_destroy", conn_ac.Connected, false)
+eq("selfcheck4/attr_sig_conn_after_destroy", conn_as.Connected, false)
+local ad_err, ad_e = raises(function() a4:SetAttribute("X", 1) end)
+check("selfcheck4/attr_destroyed_set",
+ad_err and string.find(ad_e, "destroyed instance", 1, true) ~= nil, ad_e)
+local root4 = env.Instance.new("Folder")
+root4.Name = "Root4"
+root4:SetAttribute("Tag", "r")
+local kid4 = env.Instance.new("Part")
+kid4.Name = "Kid"
+kid4.Transparency = 0.5
+local grand4 = env.Instance.new("TextLabel")
+grand4.Name = "Grand"
+grand4.Text = "hi"
+kid4.Parent = root4
+grand4.Parent = kid4
+local inst_before4 = #env.instances
+local clone4 = root4:Clone()
+check("selfcheck4/clone_is_new_instance", type(clone4) == "table" and clone4 ~= root4)
+eq("selfcheck4/clone_class", clone4.ClassName, "Folder")
+eq("selfcheck4/clone_name", clone4.Name, "Root4")
+eq("selfcheck4/clone_parent_nil", clone4.Parent, nil)
+eq("selfcheck4/clone_attr", clone4:GetAttribute("Tag"), "r")
+eq("selfcheck4/clone_tracked_count", #env.instances - inst_before4, 3)
+local ckids = clone4:GetChildren()
+eq("selfcheck4/clone_child_count", #ckids, 1)
+eq("selfcheck4/clone_child_name", ckids[1].Name, "Kid")
+eq("selfcheck4/clone_child_prop", ckids[1].Transparency, 0.5)
+check("selfcheck4/clone_child_parent", ckids[1].Parent == clone4)
+local cg = ckids[1]:GetChildren()
+eq("selfcheck4/clone_grand_name", cg[1].Name, "Grand")
+eq("selfcheck4/clone_grand_text", cg[1].Text, "hi")
+check("selfcheck4/clone_grand_parent", cg[1].Parent == ckids[1])
+eq("selfcheck4/clone_orig_children", #root4:GetChildren(), 1)
+ckids[1].Name = "Changed"
+ckids[1]:SetAttribute("Tag", "c")
+eq("selfcheck4/clone_independent_name", kid4.Name, "Kid")
+eq("selfcheck4/clone_independent_attr", root4:GetAttribute("Tag"), "r")
+eq("selfcheck4/clone_independent_grand", grand4.Text, "hi")
+local ws4 = env:get_service("Workspace")
+clone4.Parent = ws4
+eq("selfcheck4/clone_reparent", clone4.Parent, ws4)
+local dead4 = env.Instance.new("Part")
+dead4:Destroy()
+check("selfcheck4/clone_destroyed", (raises(function() dead4:Clone() end)))
+local seen4 = 0
+local env_on = M.new({ on_instance = function() seen4 = seen4 + 1 end })
+local src_on = env_on.Instance.new("Folder")
+local on_kid = env_on.Instance.new("Part")
+on_kid.Parent = src_on
+seen4 = 0
+src_on:Clone()
+eq("selfcheck4/clone_on_instance", seen4, 2)
+local env_h = M.new()
+env_h:route("https://mock.local/p4", function() return "real" end)
+local hook4 = function() return "hooked" end
+env_h.hookfunction(env_h.game.HttpGet, hook4)
+env_h.hookfunction(env_h.game.HttpPost, hook4)
+env_h.hookfunction(env_h.HttpService.GetAsync, hook4)
+eq("selfcheck4/hook_multi_get", env_h.game:HttpGet("https://mock.local/p4"), "hooked")
+eq("selfcheck4/hook_multi_post", env_h.game:HttpPost("https://mock.local/p4", "b"), "hooked")
+eq("selfcheck4/hook_multi_getasync", env_h.HttpService:GetAsync("https://mock.local/p4"), "hooked")
+eq("selfcheck4/hook_multi_restore", env_h.restorefunction(hook4), true)
+eq("selfcheck4/hook_multi_after_get", env_h.game:HttpGet("https://mock.local/p4"), "real")
+eq("selfcheck4/hook_multi_after_post", env_h.game:HttpPost("https://mock.local/p4", "b"), "real")
+eq("selfcheck4/hook_multi_after_getasync", env_h.HttpService:GetAsync("https://mock.local/p4"), "real")
+eq("selfcheck4/hook_multi_restore_twice", env_h.restorefunction(hook4), false)
+check("selfcheck4/tick_base_nan", (raises(function() M.new({ tick_base = 0 / 0 }) end)))
+check("selfcheck4/tick_base_string", (raises(function() M.new({ tick_base = "x" }) end)))
+eq("selfcheck4/tick_base_ok", M.new({ tick_base = 1 }).tick_base, 1)
+local env_g = M.new()
+local g_inst = env_g.Instance.new("Part")
+eq("selfcheck4/globals_typeof_instance", env_g.globals.typeof(g_inst), "Instance")
+eq("selfcheck4/globals_typeof_table", env_g.globals.typeof({}), "table")
+eq("selfcheck4/globals_typeof_number", env_g.globals.typeof(3), "number")
+eq("selfcheck4/globals_typeof_nil", env_g.globals.typeof(nil), "nil")
+check("selfcheck4/globals_string_lib",
+type(env_g.globals.string) == "table" and env_g.globals.string.upper("ab") == "AB")
+check("selfcheck4/globals_table_lib",
+type(env_g.globals.table) == "table" and env_g.globals.table.concat({ "a", "b" }) == "ab")
+check("selfcheck4/globals_math_lib",
+type(env_g.globals.math) == "table" and env_g.globals.math.abs(-2) == 2)
+check("selfcheck4/globals_pairs_ipairs_next",
+env_g.globals.pairs == pairs and env_g.globals.ipairs == ipairs and env_g.globals.next == next)
+check("selfcheck4/globals_type_tostring_tonumber",
+env_g.globals.type(1) == "number" and env_g.globals.tostring(1) == "1"
+and env_g.globals.tonumber("2") == 2)
+check("selfcheck4/globals_pcall_error",
+(function()
+local ok = env_g.globals.pcall(function() env_g.globals.error("boom") end)
+return ok == false
+end)())
+check("selfcheck4/globals_shared",
+env_g.globals.shared == env_g.getgenv() and env_g.globals.shared == env_g.shared)
+check("selfcheck4/globals_spawn_delay",
+env_g.globals.spawn == env_g.task.spawn and env_g.globals.delay == env_g.task.delay)
+check("selfcheck4/globals_print_meta",
+env_g.globals.print == print and env_g.globals.setmetatable == setmetatable
+and env_g.globals.rawget == rawget and env_g.globals.select == select)
+env_g.globals.warn("hello", 7, true)
+eq("selfcheck4/warn_count", #env_g.warnings, 1)
+eq("selfcheck4/warn_arg_count", #env_g.warnings[1], 3)
+eq("selfcheck4/warn_arg1", env_g.warnings[1][1], "hello")
+eq("selfcheck4/warn_arg2", env_g.warnings[1][2], "7")
+eq("selfcheck4/warn_arg3", env_g.warnings[1][3], "true")
+env_g.globals.warn()
+eq("selfcheck4/warn_noargs_count", #env_g.warnings, 2)
+eq("selfcheck4/warn_noargs_len", #env_g.warnings[2], 0)
+env_g:reset()
+eq("selfcheck4/warn_reset", #env_g.warnings, 0)
+local env_f = M.new()
+eq("selfcheck4/flush_budget_default", env_f.flush_budget, 10000)
+eq("selfcheck4/flush_truncated_default", env_f.flush_truncated, false)
+local runs4 = 0
+local function renew4()
+runs4 = runs4 + 1
+if runs4 < 10 then
+env_f.task.spawn(renew4)
+end
+end
+env_f.task.spawn(renew4)
+env_f.flush_budget = 3
+eq("selfcheck4/flush_budget_run1", env_f:flush(), 3)
+eq("selfcheck4/flush_budget_runs1", runs4, 3)
+eq("selfcheck4/flush_budget_truncated1", env_f.flush_truncated, true)
+check("selfcheck4/flush_budget_pending1", env_f:pending() >= 1, env_f:pending())
+eq("selfcheck4/flush_budget_run2", env_f:flush(), 3)
+eq("selfcheck4/flush_budget_truncated2", env_f.flush_truncated, true)
+env_f.flush_budget = 100
+eq("selfcheck4/flush_budget_run3", env_f:flush(), 4)
+eq("selfcheck4/flush_budget_runs_end", runs4, 10)
+eq("selfcheck4/flush_budget_truncated3", env_f.flush_truncated, false)
+eq("selfcheck4/flush_budget_pending_end", env_f:pending(), 0)
+env_f.flush_budget = "x"
+local fbad, fbad_e = raises(function() env_f:flush() end)
+check("selfcheck4/flush_budget_bad_type",
+fbad and string.find(fbad_e, "flush_budget must be a non-negative integer", 1, true) ~= nil, fbad_e)
+env_f.flush_budget = -1
+check("selfcheck4/flush_budget_negative", (raises(function() env_f:flush() end)))
+env_f.flush_budget = 1.5
+check("selfcheck4/flush_budget_float", (raises(function() env_f:flush() end)))
+env_f.flush_budget = 0 / 0
+check("selfcheck4/flush_budget_nan", (raises(function() env_f:flush() end)))
+env_f.flush_budget = 0
+env_f.task.spawn(function() end)
+eq("selfcheck4/flush_budget_zero_runs", env_f:flush(), 0)
+eq("selfcheck4/flush_budget_zero_truncated", env_f.flush_truncated, true)
+eq("selfcheck4/flush_budget_zero_pending", env_f:pending(), 1)
+env_f.flush_budget = 100
+eq("selfcheck4/flush_explicit_limit_runs", env_f:flush(0), 0)
+eq("selfcheck4/flush_explicit_limit_no_truncated", env_f.flush_truncated, false)
+eq("selfcheck4/flush_budget_drain_after", env_f:flush(), 1)
+env_f.flush_truncated = true
+env_f:reset()
+eq("selfcheck4/flush_truncated_reset", env_f.flush_truncated, false)
+eq("selfcheck4/flush_budget_kept_by_reset", env_f.flush_budget, 100)
+local env_k = M.new()
+local pk_err, pk_e = raises(function() env_k:press_key("E", "yes") end)
+check("selfcheck4/press_key_down_type",
+pk_err and string.find(pk_e, "down must be a boolean", 1, true) ~= nil, pk_e)
+env_k:press_key("E")
+eq("selfcheck4/press_key_default_true",
+env_k:get_service("UserInputService"):IsKeyDown("E"), true)
+env_k:press_key("E", false)
+eq("selfcheck4/press_key_false",
+env_k:get_service("UserInputService"):IsKeyDown("E"), false)
+end
+do
+local function has(err_s, needle)
+return string.find(err_s, needle, 1, true) ~= nil
+end
+local env_r = M.new()
+local ws_r = env_r.game:GetService("Workspace")
+local rs_r = env_r.game:GetService("ReplicatedStorage")
+local part_r = env_r.Instance.new("Part")
+local lbl_r = env_r.Instance.new("TextLabel")
+lbl_r.Parent = part_r
+part_r.Parent = ws_r
+local fold_r = env_r.Instance.new("Folder")
+fold_r.Parent = rs_r
+local added_r, removed_r = 0, 0
+ws_r.ChildAdded:Connect(function() added_r = added_r + 1 end)
+ws_r.ChildRemoved:Connect(function() removed_r = removed_r + 1 end)
+eq("selfcheck5/reset_ws_before", #ws_r:GetChildren(), 1)
+env_r:reset()
+eq("selfcheck5/reset_ws_children_zero", #ws_r:GetChildren(), 0)
+eq("selfcheck5/reset_rs_children_zero", #rs_r:GetChildren(), 0)
+eq("selfcheck5/reset_part_detached", part_r.Parent, nil)
+eq("selfcheck5/reset_fold_detached", fold_r.Parent, nil)
+eq("selfcheck5/reset_part_subtree_kept", lbl_r.Parent, part_r)
+eq("selfcheck5/reset_no_childremoved", removed_r, 0)
+check("selfcheck5/reset_ws_same_table", env_r.game:GetService("Workspace") == ws_r)
+local p2_r = env_r.Instance.new("Part")
+p2_r.Parent = ws_r
+eq("selfcheck5/reset_ws_usable", #ws_r:GetChildren(), 1)
+eq("selfcheck5/reset_old_listener_gone", added_r, 0)
+eq("selfcheck5/reset_part_not_readded", ws_r:GetChildren()[1], p2_r)
+eq("selfcheck5/reset_instances_empty_after_add", #env_r.instances, 1)
+local env_b = M.new()
+local run_b = env_b.game:GetService("RunService")
+local ok_p1, e_p1 = raises(function() run_b:BindToRenderStep("p", "abc", function() end) end)
+check("selfcheck5/bind_prio_string", ok_p1 and has(e_p1, "finite number priority"), e_p1)
+local ok_p2, e_p2 = raises(function() run_b:BindToRenderStep("p", nil, function() end) end)
+check("selfcheck5/bind_prio_nil", ok_p2 and has(e_p2, "finite number priority"), e_p2)
+local ok_p3, e_p3 = raises(function() run_b:BindToRenderStep("p", 0 / 0, function() end) end)
+check("selfcheck5/bind_prio_nan", ok_p3 and has(e_p3, "finite number priority"), e_p3)
+local ok_p4, e_p4 = raises(function() run_b:BindToRenderStep("p", math.huge, function() end) end)
+check("selfcheck5/bind_prio_inf", ok_p4 and has(e_p4, "finite number priority"), e_p4)
+local ok_p5, e_p5 = raises(function() run_b:BindToRenderStep("p", -math.huge, function() end) end)
+check("selfcheck5/bind_prio_neginf", ok_p5 and has(e_p5, "finite number priority"), e_p5)
+eq("selfcheck5/bind_bad_not_registered", #run_b._bound, 0)
+local order_b = {}
+run_b:BindToRenderStep("zero", 0, function() order_b[#order_b + 1] = "zero" end)
+run_b:BindToRenderStep("neg", -5, function() order_b[#order_b + 1] = "neg" end)
+run_b:BindToRenderStep("five", 5, function() order_b[#order_b + 1] = "five" end)
+env_b:advance(0)
+eq("selfcheck5/bind_order_first", order_b[1], "neg")
+eq("selfcheck5/bind_order_second", order_b[2], "zero")
+eq("selfcheck5/bind_order_third", order_b[3], "five")
+run_b:UnbindFromRenderStep("zero")
+order_b = {}
+env_b:advance(0)
+eq("selfcheck5/unbind_removed", #order_b, 2)
+eq("selfcheck5/unbind_removed_first", order_b[1], "neg")
+local ok_u1, e_u1 = raises(function() run_b:UnbindFromRenderStep(nil) end)
+check("selfcheck5/unbind_nil", ok_u1 and has(e_u1, "non-empty name"), e_u1)
+local ok_u2, e_u2 = raises(function() run_b:UnbindFromRenderStep("") end)
+check("selfcheck5/unbind_empty", ok_u2 and has(e_u2, "non-empty name"), e_u2)
+local ok_u3, e_u3 = raises(function() run_b:UnbindFromRenderStep(5) end)
+check("selfcheck5/unbind_number", ok_u3 and has(e_u3, "non-empty name"), e_u3)
+local env_c = M.new()
+env_c.setclipboard("hi")
+eq("selfcheck5/clip_ok", env_c.clipboard, "hi")
+eq("selfcheck5/clip_writes_ok", env_c.clipboard_writes, 1)
+local ok_c1, e_c1 = raises(function() env_c.setclipboard(nil) end)
+check("selfcheck5/clip_nil", ok_c1 and has(e_c1, "setclipboard expects a string"), e_c1)
+local ok_c2, e_c2 = raises(function() env_c.setclipboard({}) end)
+check("selfcheck5/clip_table", ok_c2 and has(e_c2, "setclipboard expects a string"), e_c2)
+local ok_c3, e_c3 = raises(function() env_c.setclipboard(5) end)
+check("selfcheck5/clip_number", ok_c3 and has(e_c3, "setclipboard expects a string"), e_c3)
+eq("selfcheck5/clip_unchanged", env_c.clipboard, "hi")
+eq("selfcheck5/clip_writes_unchanged", env_c.clipboard_writes, 1)
+local env_p = M.new()
+local ok_k1, e_k1 = raises(function() env_p:press_key({}) end)
+check("selfcheck5/key_table", ok_k1 and has(e_k1, "non-empty key name"), e_k1)
+local ok_k2, e_k2 = raises(function() env_p:press_key("") end)
+check("selfcheck5/key_empty", ok_k2 and has(e_k2, "non-empty key name"), e_k2)
+local ok_k3, e_k3 = raises(function() env_p:press_key(nil) end)
+check("selfcheck5/key_nil", ok_k3 and has(e_k3, "non-empty key name"), e_k3)
+local ok_k4, e_k4 = raises(function() env_p:press_key(5) end)
+check("selfcheck5/key_number", ok_k4 and has(e_k4, "non-empty key name"), e_k4)
+local uis_p = env_p:get_service("UserInputService")
+local began_p = 0
+uis_p.InputBegan:Connect(function() began_p = began_p + 1 end)
+env_p:press_key("F")
+eq("selfcheck5/key_valid_fires", began_p, 1)
+eq("selfcheck5/key_valid_down", uis_p:IsKeyDown("F"), true)
+local env_n = M.new()
+local lab_n = env_n.Instance.new("TextLabel")
+lab_n.Text = "keep"
+local ch_n, sig_n = 0, 0
+lab_n.Changed:Connect(function() ch_n = ch_n + 1 end)
+lab_n:GetPropertyChangedSignal("Text"):Connect(function() sig_n = sig_n + 1 end)
+local ok_x1, e_x1 = raises(function() lab_n.Text = nil end)
+check("selfcheck5/prop_nil_text", ok_x1 and has(e_x1, "cannot assign nil to property Text"), e_x1)
+eq("selfcheck5/prop_nil_text_kept", lab_n.Text, "keep")
+eq("selfcheck5/prop_nil_changed_zero", ch_n, 0)
+eq("selfcheck5/prop_nil_signal_zero", sig_n, 0)
+local ok_x2, e_x2 = raises(function() lab_n.Transparency = nil end)
+check("selfcheck5/prop_nil_other", ok_x2 and has(e_x2, "cannot assign nil to property Transparency"), e_x2)
+local ok_x3, e_x3 = raises(function() lab_n.Name = nil end)
+check("selfcheck5/prop_name_nil_still_typed", ok_x3 and has(e_x3, "Name must be a string"), e_x3)
+local ok_x4 = pcall(function() lab_n.Parent = nil end)
+check("selfcheck5/prop_parent_nil_allowed", ok_x4)
+local fold_n = env_n.Instance.new("Folder")
+lab_n.Parent = fold_n
+eq("selfcheck5/prop_parent_set_ok", lab_n.Parent, fold_n)
+lab_n.Parent = nil
+eq("selfcheck5/prop_parent_unset_ok", lab_n.Parent, nil)
+local env_q = M.new()
+local part_q = env_q.Instance.new("Part")
+local attr_q, attrsig_q = 0, 0
+part_q.AttributeChanged:Connect(function() attr_q = attr_q + 1 end)
+part_q:GetAttributeChangedSignal("n"):Connect(function() attrsig_q = attrsig_q + 1 end)
+part_q:SetAttribute("n", 0 / 0)
+part_q:SetAttribute("n", 0 / 0)
+eq("selfcheck5/nan_attr_once", attr_q, 1)
+eq("selfcheck5/nan_attr_sig_once", attrsig_q, 1)
+local nv = part_q:GetAttribute("n")
+check("selfcheck5/nan_attr_read_nan", type(nv) == "number" and nv ~= nv)
+part_q:SetAttribute("n", 1)
+part_q:SetAttribute("n", 1)
+eq("selfcheck5/nan_attr_to_number_fires", attr_q, 2)
+local ch_q, sig_q = 0, 0
+part_q.Changed:Connect(function() ch_q = ch_q + 1 end)
+part_q:GetPropertyChangedSignal("Transparency"):Connect(function() sig_q = sig_q + 1 end)
+part_q.Transparency = 0 / 0
+part_q.Transparency = 0 / 0
+eq("selfcheck5/nan_prop_changed_once", ch_q, 1)
+eq("selfcheck5/nan_prop_sig_once", sig_q, 1)
+part_q.Transparency = 0.5
+part_q.Transparency = 0.5
+eq("selfcheck5/nan_prop_to_number_fires", ch_q, 2)
+check("selfcheck5/nan_prop_read_nan", (function()
+part_q.Transparency = 0 / 0
+local v = part_q.Transparency
+return type(v) == "number" and v ~= v
+end)())
+local env_t = M.new()
+local ok_t1, e_t1 = raises(function() env_t:advance(math.huge) end)
+check("selfcheck5/advance_inf", ok_t1 and has(e_t1, "finite non-negative number"), e_t1)
+eq("selfcheck5/advance_inf_now_kept", env_t.now, 0)
+local ok_t2, e_t2 = raises(function() env_t.task.wait(math.huge) end)
+check("selfcheck5/wait_inf", ok_t2 and has(e_t2, "finite non-negative number"), e_t2)
+eq("selfcheck5/wait_inf_now_kept", env_t.now, 0)
+local delay_ran = 0
+local ok_t3, e_t3 = raises(function() env_t.task.delay(math.huge, function() delay_ran = delay_ran + 1 end) end)
+check("selfcheck5/delay_inf", ok_t3 and has(e_t3, "finite non-negative number"), e_t3)
+local ok_t4, e_t4 = raises(function() env_t.Instance.new("Folder"):WaitForChild("ghost", math.huge) end)
+check("selfcheck5/wfc_inf", ok_t4 and has(e_t4, "finite non-negative number"), e_t4)
+local ok_t5, e_t5 = raises(function() M.new({ tick_base = math.huge }) end)
+check("selfcheck5/tick_base_inf", ok_t5 and has(e_t5, "finite number"), e_t5)
+local ok_t6, e_t6 = raises(function() M.new({ tick_base = -math.huge }) end)
+check("selfcheck5/tick_base_neginf", ok_t6 and has(e_t6, "finite number"), e_t6)
+local ok_t7, e_t7 = raises(function() env_t:advance(-math.huge) end)
+check("selfcheck5/advance_neginf", ok_t7 and has(e_t7, "finite non-negative number"), e_t7)
+eq("selfcheck5/delays_not_queued_on_bad_delay", #env_t._delays, 0)
+check("selfcheck5/finite_wait_ok", env_t.task.wait(0.25) == 0.25)
+eq("selfcheck5/finite_wait_now", env_t.now, 0.25)
+eq("selfcheck5/finite_advance_ok", env_t:advance(0.25), 0)
+eq("selfcheck5/finite_advance_now", env_t.now, 0.5)
+local env_s = M.new()
+local ok_g1, e_g1 = raises(function() env_s:get_service(nil) end)
+check("selfcheck5/get_service_nil", ok_g1 and has(e_g1, "get_service expects a non-empty string"), e_g1)
+local ok_g2, e_g2 = raises(function() env_s:get_service(5) end)
+check("selfcheck5/get_service_number", ok_g2 and has(e_g2, "get_service expects a non-empty string"), e_g2)
+local ok_g3, e_g3 = raises(function() env_s:get_service("") end)
+check("selfcheck5/get_service_empty", ok_g3 and has(e_g3, "get_service expects a non-empty string"), e_g3)
+check("selfcheck5/get_service_valid", type(env_s:get_service("Workspace")) == "table")
+local ok_g4, e_g4 = raises(function() env_s:register_service("X", 5) end)
+check("selfcheck5/register_service_number", ok_g4 and has(e_g4, "register_service expects a service object"), e_g4)
+local svc_s = { ping = function() return "pong" end }
+eq("selfcheck5/register_service_ok", env_s:register_service("X2", svc_s), svc_s)
+eq("selfcheck5/register_service_readback", env_s:get_service("X2"), svc_s)
+local ok_s1, e_s1 = raises(function() M.sched.new(5) end)
+check("selfcheck5/sched_opts_number", ok_s1 and has(e_s1, "opts must be a table"), e_s1)
+local ok_s2, e_s2 = raises(function() M.sched.new("x") end)
+check("selfcheck5/sched_opts_string", ok_s2 and has(e_s2, "opts must be a table"), e_s2)
+eq("selfcheck5/sched_default_period", M.sched.new().period, 8)
+eq("selfcheck5/sched_period_opt", M.sched.new({ period = 4 }).period, 4)
+local sch_s = M.sched.new({ period = 2 })
+eq("selfcheck5/sched_add_still_ok", sch_s:add(function() end), 1)
+local env_f = M.new()
+env_f.flush_budget = 2
+for _ = 1, 5 do
+env_f.task.spawn(function() end)
+end
+eq("selfcheck5/flush_budget_ran", env_f:flush(), 2)
+eq("selfcheck5/flush_budget_flag_true", env_f.flush_truncated, true)
+eq("selfcheck5/flush_explicit_ran", env_f:flush(1), 1)
+eq("selfcheck5/flush_explicit_flag_false", env_f.flush_truncated, false)
+eq("selfcheck5/flush_budget_rest", env_f:flush(), 2)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
