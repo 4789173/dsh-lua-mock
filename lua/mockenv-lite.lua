@@ -71,6 +71,17 @@ return sig
 end
 M.new_signal = new_signal
 local STATE = setmetatable({}, { __mode = "k" })
+local HOST_MTS = {}
+do
+local probes = { "", 0, true, print, coroutine.create(function() end) }
+for i = 1, #probes do
+local mt = getmetatable(probes[i])
+if mt ~= nil then
+HOST_MTS[mt] = true
+end
+end
+end
+local ENV_MT_OWNER = setmetatable({}, { __mode = "k" })
 local function same_value(a, b)
 if a == b then
 return true
@@ -328,6 +339,24 @@ st.attr_signals[name] = sig
 end
 return sig
 end
+local function copy_prop_value(v, seen)
+if type(v) ~= "table" then
+return v
+end
+if type(v.Fire) == "function" and type(v.Connect) == "function"
+and type(v.DisconnectAll) == "function" then
+return nil
+end
+if seen[v] ~= nil then
+return seen[v]
+end
+local out = {}
+seen[v] = out
+for k, val in pairs(v) do
+out[k] = copy_prop_value(val, seen)
+end
+return out
+end
 function inst_methods:Clone()
 local st = STATE[self]
 if st == nil then
@@ -342,9 +371,13 @@ local cst = STATE[copy]
 if cst == nil then
 error("Clone: Instance.new returned a non-instance", 2)
 end
+local seen_props = {}
 for k, v in pairs(st.props) do
 if k ~= "ClassName" and k ~= "Parent" then
-cst.props[k] = v
+local copied = copy_prop_value(v, seen_props)
+if copied ~= nil then
+cst.props[k] = copied
+end
 end
 end
 for k, v in pairs(st.attrs) do
@@ -513,6 +546,9 @@ local st = STATE[self]
 if st == nil then
 error("instance is not initialized", 2)
 end
+if st.destroyed then
+error("attempted to remove tag on a destroyed instance: " .. tag, 2)
+end
 st.tags[tag] = nil
 return nil
 end
@@ -665,6 +701,19 @@ cur = STATE[cur].props.Parent
 end
 return false
 end
+function inst_methods:IsAncestorOf(descendant)
+if type(descendant) ~= "table" or STATE[descendant] == nil then
+error("IsAncestorOf expects an Instance", 2)
+end
+local cur = STATE[descendant].props.Parent
+while cur ~= nil do
+if cur == self then
+return true
+end
+cur = STATE[cur].props.Parent
+end
+return false
+end
 function M.new(opts)
 if opts ~= nil and type(opts) ~= "table" then
 error("opts must be a table", 2)
@@ -798,6 +847,7 @@ for k, v in pairs(inst_mt) do
 env_inst_mt[k] = v
 end
 env._inst_mt = env_inst_mt
+ENV_MT_OWNER[env_inst_mt] = env
 local function make_instance(class_name, internal)
 local inst = setmetatable({}, env_inst_mt)
 local st = {
@@ -879,13 +929,19 @@ env.instances[#env.instances + 1] = inst
 end
 return inst
 end
-env.Instance.new = hookable(function(class_name)
+env.Instance.new = hookable(function(class_name, parent)
 if type(class_name) ~= "string" or class_name == "" then
 error("Instance.new expects a non-empty class name", 2)
+end
+if parent ~= nil and (type(parent) ~= "table" or STATE[parent] == nil) then
+error("Instance.new expects an Instance or nil as second argument", 2)
 end
 local inst = make_instance(class_name, false)
 if env.on_instance ~= nil then
 env.on_instance(inst)
+end
+if parent ~= nil then
+inst.Parent = parent
 end
 return inst
 end)
@@ -1098,6 +1154,9 @@ function svc:Create(inst, info, goal)
 if type(inst) ~= "table" or STATE[inst] == nil then
 error("TweenService:Create expects an instance", 2)
 end
+if STATE[inst].destroyed then
+error("TweenService:Create: instance has been destroyed", 2)
+end
 if type(info) ~= "table" then
 error("TweenService:Create expects a TweenInfo table", 2)
 end
@@ -1304,7 +1363,11 @@ end
 if t ~= nil and (type(t) ~= "number" or t ~= t) then
 error("os.date expects a numeric time", 2)
 end
-return host_os.date(fmt or "%c", t or math.floor(env.tick_base + env.now))
+if t ~= nil and (t == math.huge or t == -math.huge) then
+error("os.date expects a finite numeric time", 2)
+end
+local stamp = t ~= nil and math.floor(t) or math.floor(env.tick_base + env.now)
+return host_os.date(fmt or "%c", stamp)
 end,
 }
 function env:advance(dt)
@@ -1462,9 +1525,19 @@ end
 if type(hook) ~= "function" then
 error("hookmetamethod expects a function", 2)
 end
+if type(obj) ~= "table" then
+error("hookmetamethod expects a table object", 2)
+end
 local mt = getmetatable(obj)
 if type(mt) ~= "table" then
 error("hookmetamethod: object has no metatable", 2)
+end
+if HOST_MTS[mt] then
+error("hookmetamethod: cannot hook a host shared metatable", 2)
+end
+local owner = ENV_MT_OWNER[mt]
+if owner ~= nil and owner ~= env then
+error("hookmetamethod: cannot hook another mock environment's instance metatable", 2)
 end
 local old = mt[name]
 mt[name] = hook
@@ -1479,9 +1552,19 @@ env.clipboard = text
 env.clipboard_writes = env.clipboard_writes + 1
 return nil
 end)
+local enum_item_mt, enum_type_mt  -- 下面 Enum 段填充；typeof 要按元表认出 EnumItem / Enum
 local function typeof_fn(v)
-if type(v) == "table" and STATE[v] ~= nil then
+if type(v) == "table" then
+if STATE[v] ~= nil then
 return "Instance"
+end
+local mt = getmetatable(v)
+if mt ~= nil and mt == enum_item_mt then
+return "EnumItem"
+end
+if mt ~= nil and mt == enum_type_mt then
+return "Enum"
+end
 end
 return type(v)
 end
@@ -1617,7 +1700,7 @@ end
 local enum_type_cache = {}
 local enum_items = {}  -- [enum_type] = { [name] = item }
 local enum_next = {}   -- [enum_type] = 下一个 Value
-local enum_item_mt = {
+enum_item_mt = {
 __index = nil, -- 下面设置成自身，让 :IsA() 能被查到
 __tostring = function(self)
 return "Enum." .. self.EnumType.Name .. "." .. self.Name
@@ -1627,7 +1710,7 @@ return other == self.EnumType
 end,
 }
 enum_item_mt.__index = enum_item_mt
-local enum_type_mt = {
+enum_type_mt = {
 __index = function(self, k)
 if type(k) ~= "string" then
 return nil
@@ -1778,6 +1861,9 @@ end
 end
 end
 end
+end
+if self.camera ~= nil then
+clear_instance_signals(self.camera)
 end
 local rs = self.services.RunService
 if rs ~= nil and rs._bound ~= nil then
@@ -4020,6 +4106,92 @@ local before = #e.warnings
 e.globals.warn("w", 1)
 check("selfcheck6F/warn_recorded", #e.warnings == before + 1
 and e.warnings[#e.warnings][1] == "w" and e.warnings[#e.warnings][2] == "1")
+end
+do
+local e = M.new()
+local ok_str, err_str = pcall(e.hookmetamethod, "abc", "__index", function() return "X" end)
+check("selfcheck7/hook_mt_string_rejected", not ok_str and string.find(tostring(err_str), "table object", 1, true) ~= nil)
+check("selfcheck7/host_string_intact", ("abc").sub ~= nil and ("abc").sub("abc", 1, 1) == "a")
+local ok_num = pcall(e.hookmetamethod, 1, "__index", function() end)
+check("selfcheck7/hook_mt_number_rejected", not ok_num)
+local ok_shared_mt = pcall(e.hookmetamethod, setmetatable({}, getmetatable("")), "__index", function() end)
+check("selfcheck7/hook_mt_host_mt_table_rejected", not ok_shared_mt)
+local other = M.new()
+local oi = other.Instance.new("Part")
+local ok_cross, err_cross = pcall(e.hookmetamethod, oi, "__index", function() return "X" end)
+check("selfcheck7/hook_mt_cross_env_rejected", not ok_cross
+and string.find(tostring(err_cross), "another mock environment", 1, true) ~= nil)
+eq("selfcheck7/hook_mt_cross_env_untouched", oi.Name, "Part")
+local mi = e.Instance.new("Part")
+local old_idx7 = e.hookmetamethod(mi, "__index", function(_, k) return "h:" .. tostring(k) end)
+eq("selfcheck7/hook_mt_own_effect", mi.Foo, "h:Foo")
+e:reset()
+eq("selfcheck7/hook_mt_own_restored", mi.Name, "Part")
+local re = M.new()
+local re7 = re.Instance.new("RemoteEvent")
+local orig_hits, clone_hits = 0, 0
+re7.OnClientEvent:Connect(function() orig_hits = orig_hits + 1 end)
+re7.OnServerEvent:Connect(function() orig_hits = orig_hits + 10 end)
+local re7c = re7:Clone()
+check("selfcheck7/clone_remote_signals_fresh", re7c.OnClientEvent ~= re7.OnClientEvent
+and re7c.OnServerEvent ~= re7.OnServerEvent)
+re7c.OnClientEvent:Connect(function() clone_hits = clone_hits + 1 end)
+re7c:FireClient(nil, 1)
+eq("selfcheck7/clone_remote_own_listener", clone_hits, 1)
+eq("selfcheck7/clone_remote_orig_not_called", orig_hits, 0)
+re7c:Destroy()
+re7:FireClient(nil, 2)
+eq("selfcheck7/clone_destroy_keeps_orig_listener", orig_hits, 1)
+re7:FireServer("x")
+eq("selfcheck7/clone_destroy_keeps_orig_serversig", orig_hits, 11)
+local cam = re.workspace.CurrentCamera
+local cam2 = cam:Clone()
+check("selfcheck7/clone_camera_cframe_copied", cam2.CFrame ~= cam.CFrame
+and cam2.CFrame.Position ~= cam.CFrame.Position
+and cam2.Position ~= cam.Position
+and cam2.CFrame.Position.X == cam.CFrame.Position.X
+and cam2.Position.X == cam.Position.X)
+cam2.CFrame.Position.X = 999
+check("selfcheck7/clone_camera_cframe_isolated", cam.CFrame.Position.X ~= 999)
+local p7 = e.Instance.new("Part")
+p7:AddTag("keep")
+p7:Destroy()
+local ok_rm, err_rm = pcall(p7.RemoveTag, p7, "keep")
+check("selfcheck7/remove_tag_destroyed_err", not ok_rm
+and string.find(tostring(err_rm), "remove tag on a destroyed instance", 1, true) ~= nil)
+check("selfcheck7/destroyed_tag_kept", p7:HasTag("keep") == true and #p7:GetTags() == 1)
+eq("selfcheck7/os_date_float_floors", e.os.date("%Y", 1700000000.9), e.os.date("%Y", 1700000000))
+check("selfcheck7/os_date_huge_err", (raises(function() e.os.date("%Y", math.huge) end)))
+check("selfcheck7/os_date_neginf_err", (raises(function() e.os.date("%Y", -math.huge) end)))
+local ts7 = e.game:GetService("TweenService")
+local dead7 = e.Instance.new("Part")
+dead7:Destroy()
+check("selfcheck7/tween_create_destroyed_err", (raises(function() ts7:Create(dead7, {}, { Name = "x" }) end)))
+local e8 = M.new()
+local cam8 = e8.workspace.CurrentCamera
+local cam_hits = 0
+cam8.Changed:Connect(function() cam_hits = cam_hits + 1 end)
+cam8:GetPropertyChangedSignal("Position"):Connect(function() cam_hits = cam_hits + 1 end)
+cam8.Position = { X = 1, Y = 0, Z = 0 }
+eq("selfcheck7/camera_signal_before_reset", cam_hits, 2)
+e8:reset()
+cam8.Position = { X = 2, Y = 0, Z = 0 }
+eq("selfcheck7/camera_signal_cleared_by_reset", cam_hits, 2)
+local ty7 = e.globals.typeof
+eq("selfcheck7/typeof_enum_item", ty7(e.Enum.KeyCode.E), "EnumItem")
+eq("selfcheck7/typeof_enum_type", ty7(e.Enum.KeyCode), "Enum")
+eq("selfcheck7/typeof_plain_table_still_table", ty7({}), "table")
+local anc = e.Instance.new("Folder")
+local desc = e.Instance.new("Part")
+desc.Parent = anc
+check("selfcheck7/is_ancestor_of", anc:IsAncestorOf(desc) == true
+and desc:IsAncestorOf(anc) == false and anc:IsAncestorOf(anc) == false)
+check("selfcheck7/is_ancestor_bad_arg", (raises(function() anc:IsAncestorOf(nil) end)))
+local np = e.Instance.new("Folder")
+local nchild = e.Instance.new("Part", np)
+check("selfcheck7/new_parent_arg", nchild.Parent == np and #np:GetChildren() == 1)
+check("selfcheck7/new_parent_bad", (raises(function() e.Instance.new("Part", 5) end)))
+check("selfcheck7/new_parent_nil_ok", e.Instance.new("Part", nil).Parent == nil)
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
