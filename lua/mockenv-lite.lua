@@ -3,6 +3,7 @@ local unpack_ = table.unpack or unpack
 local pack = function(...)
 return { n = select("#", ...), ... }
 end
+local host_os = os
 local M = {}
 local function new_signal()
 local sig = { _listeners = {}, _conns = {}, _seq = 0 }
@@ -99,6 +100,21 @@ env.errors[#env.errors + 1] = { stage = "signal", err = errs[i] }
 end
 end
 end
+local function fire_ancestry_changed(inst, new_parent)
+local st = STATE[inst]
+if st == nil then
+return
+end
+local _, errs = st.ancestry_changed:Fire(inst, new_parent)
+report_signal_errs(st.env, errs)
+local kids = {}
+for i = 1, #st.children do
+kids[i] = st.children[i]
+end
+for i = 1, #kids do
+fire_ancestry_changed(kids[i], new_parent)
+end
+end
 local function find_child_direct(inst, name)
 local c = STATE[inst].children
 for i = 1, #c do
@@ -125,6 +141,19 @@ end
 if k == "AttributeChanged" then
 return st.attr_changed
 end
+if k == "AncestryChanged" then
+return st.ancestry_changed
+end
+if k == "Destroying" then
+return st.destroying
+end
+local im = st.methods
+if im ~= nil then
+local mm = im[k]
+if mm ~= nil then
+return mm
+end
+end
 local m = inst_methods[k]
 if m ~= nil then
 return m
@@ -135,7 +164,8 @@ function inst_mt.__newindex(self, k, v)
 if type(k) ~= "string" then
 error("instance property key must be a string", 2)
 end
-if k == "Changed" or k == "ChildAdded" or k == "ChildRemoved" or k == "AttributeChanged" then
+if k == "Changed" or k == "ChildAdded" or k == "ChildRemoved" or k == "AttributeChanged"
+or k == "AncestryChanged" or k == "Destroying" then
 error(k .. " is read-only", 2)
 end
 if k == "ClassName" then
@@ -207,6 +237,7 @@ report_signal_errs(st.env, errs_s)
 end
 local _, errs_c = st.changed:Fire("Parent")
 report_signal_errs(st.env, errs_c)
+fire_ancestry_changed(self, v)
 return
 end
 local old = st.props[k]
@@ -319,6 +350,9 @@ end
 for k, v in pairs(st.attrs) do
 cst.attrs[k] = v
 end
+for k in pairs(st.tags) do
+cst.tags[k] = true
+end
 for i = 1, #st.children do
 local child_copy = inst_methods.Clone(st.children[i])
 local ccst = STATE[child_copy]
@@ -329,6 +363,7 @@ return copy
 end
 local CLASS_ANCESTORS = {
 PVInstance = { "Instance" },
+Camera = { "PVInstance", "Instance" },
 BasePart = { "PVInstance", "Instance" },
 Part = { "BasePart", "PVInstance", "Instance" },
 MeshPart = { "BasePart", "PVInstance", "Instance" },
@@ -344,6 +379,8 @@ Model = { "PVInstance", "Instance" },
 Workspace = { "Model", "PVInstance", "Instance" },
 Player = { "Instance" },
 LuaSourceContainer = { "Instance" },
+RemoteEvent = { "Instance" },
+RemoteFunction = { "Instance" },
 Script = { "LuaSourceContainer", "Instance" },
 LocalScript = { "LuaSourceContainer", "Instance" },
 ModuleScript = { "LuaSourceContainer", "Instance" },
@@ -393,6 +430,8 @@ if st.destroyed then
 return nil
 end
 st.destroyed = true
+local _, derrs = st.destroying:Fire()
+report_signal_errs(st.env, derrs)
 local snapshot = {}
 for i = 1, #st.children do
 snapshot[i] = st.children[i]
@@ -410,6 +449,7 @@ local _, errs = pst.child_removed:Fire(self)
 report_signal_errs(st.env, errs)
 end
 end
+fire_ancestry_changed(self, nil)
 for _, sig in pairs(st.signals) do
 sig:DisconnectAll()
 end
@@ -420,10 +460,81 @@ st.changed:DisconnectAll()
 st.child_added:DisconnectAll()
 st.child_removed:DisconnectAll()
 st.attr_changed:DisconnectAll()
+st.ancestry_changed:DisconnectAll()
+st.destroying:DisconnectAll()
+if st.props.OnClientEvent ~= nil then
+st.props.OnClientEvent:DisconnectAll()
+end
+if st.props.OnServerEvent ~= nil then
+st.props.OnServerEvent:DisconnectAll()
+end
 return nil
 end
 function inst_methods:IsDestroyed()
 return STATE[self].destroyed == true
+end
+function inst_methods:ClearAllChildren()
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+local snapshot = {}
+for i = 1, #st.children do
+snapshot[i] = st.children[i]
+end
+for i = 1, #snapshot do
+local cst = STATE[snapshot[i]]
+if cst ~= nil and not cst.destroyed then
+inst_methods.Destroy(snapshot[i])
+end
+end
+return nil
+end
+local function check_tag_name(tag, fname)
+if type(tag) ~= "string" or tag == "" then
+error(fname .. " expects a non-empty tag name", 3)
+end
+end
+function inst_methods:AddTag(tag)
+check_tag_name(tag, "AddTag")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+if st.destroyed then
+error("attempted to add tag on a destroyed instance: " .. tag, 2)
+end
+st.tags[tag] = true
+return nil
+end
+function inst_methods:RemoveTag(tag)
+check_tag_name(tag, "RemoveTag")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+st.tags[tag] = nil
+return nil
+end
+function inst_methods:HasTag(tag)
+check_tag_name(tag, "HasTag")
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+return st.tags[tag] == true
+end
+function inst_methods:GetTags()
+local st = STATE[self]
+if st == nil then
+error("instance is not initialized", 2)
+end
+local out = {}
+for k in pairs(st.tags) do
+out[#out + 1] = k
+end
+table.sort(out)
+return out
 end
 function inst_methods:GetChildren()
 local st = STATE[self]
@@ -578,6 +689,7 @@ env.instances = {}
 env._routes = {}
 env._queue = {}
 env._head = 0       -- 队列读指针（已消费的条数）
+env._threads = {}   -- task.spawn / task.delay 返回的 thread 句柄 -> 队列/延迟条目
 env._gc = {}
 env.on_instance = opts.on_instance
 env.now = 0
@@ -688,20 +800,80 @@ end
 env._inst_mt = env_inst_mt
 local function make_instance(class_name, internal)
 local inst = setmetatable({}, env_inst_mt)
-STATE[inst] = {
+local st = {
 props = { ClassName = class_name, Name = class_name, Text = "", Parent = nil },
 signals = {},
 changed = new_signal(),
 child_added = new_signal(),
 child_removed = new_signal(),
+ancestry_changed = new_signal(),
+destroying = new_signal(),
 attrs = {},
 attr_changed = new_signal(),
 attr_signals = {},
 children = {},
+tags = {},
+methods = nil,
 destroyed = false,
 env = env,
 internal = internal == true,
 }
+STATE[inst] = st
+if class_name == "RemoteEvent" or class_name == "RemoteFunction" then
+local remote = class_name
+local m = {}
+local function own(self)
+local s = STATE[self]
+if s == nil then
+error("instance is not initialized", 2)
+end
+if s.destroyed then
+error("attempted to use a destroyed " .. remote, 2)
+end
+return s
+end
+if remote == "RemoteEvent" then
+st.props.OnClientEvent = new_signal()
+st.props.OnServerEvent = new_signal()
+m.FireServer = function(self, ...)
+local s = own(self)
+local lp = env:get_service("Players").LocalPlayer
+local _, errs = s.props.OnServerEvent:Fire(lp, ...)
+report_signal_errs(env, errs)
+return nil
+end
+m.FireClient = function(self, player, ...)
+local s = own(self)
+local _, errs = s.props.OnClientEvent:Fire(...)
+report_signal_errs(env, errs)
+return nil
+end
+m.FireAllClients = function(self, ...)
+local s = own(self)
+local _, errs = s.props.OnClientEvent:Fire(...)
+report_signal_errs(env, errs)
+return nil
+end
+else
+m.InvokeServer = function(self, ...)
+local s = own(self)
+local cb = s.props.OnServerInvoke
+if type(cb) ~= "function" then
+return nil
+end
+return cb(env:get_service("Players").LocalPlayer, ...)
+end
+m.InvokeClient = function(self, player, ...)
+local s = own(self)
+local cb = s.props.OnClientInvoke
+if type(cb) ~= "function" then
+return nil
+end
+return cb(...)
+end
+end
+st.methods = m
+end
 if not internal then
 env.instances[#env.instances + 1] = inst
 end
@@ -721,8 +893,11 @@ local function spawn(fn, ...)
 if type(fn) ~= "function" then
 error("task.spawn expects a function", 2)
 end
-env._queue[#env._queue + 1] = { fn = fn, args = pack(...) }
-return nil
+local co = coroutine.create(fn)
+local item = { fn = fn, args = pack(...), thread = co, cancelled = false, ran = false }
+env._queue[#env._queue + 1] = item
+env._threads[co] = item
+return co
 end
 env.task = { spawn = spawn, defer = spawn }
 local function compact_queue(q, head)
@@ -761,9 +936,12 @@ while ran < cap and self._queue == q and self._head < #q do
 self._head = self._head + 1
 local item = q[self._head]
 ran = ran + 1
+if not item.cancelled then
+item.ran = true
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
 if not ok then
 self.errors[#self.errors + 1] = { stage = "task", err = err }
+end
 end
 end
 self.flush_truncated = unlimited and self._queue == q and self._head < #q and ran >= cap
@@ -790,6 +968,23 @@ local service_creators = {}
 service_creators.Workspace = function()
 local ws = make_instance("Workspace", true)
 env.workspace = ws
+local cam = make_instance("Camera", true)
+cam.Name = "CurrentCamera"
+cam.CFrame = { Position = { X = 0, Y = 0, Z = 0 }, lookAt = { X = 0, Y = 0, Z = 0 } }
+cam.Position = { X = 0, Y = 0, Z = 0 }
+cam.LookAt = function(self, target)
+local st = STATE[self]
+if st == nil then
+error("Camera.LookAt: instance is not initialized", 2)
+end
+if type(target) ~= "table" then
+error("Camera.LookAt expects a Vector3-like table", 2)
+end
+st.props.CFrame = { Position = st.props.Position, lookAt = target }
+return nil
+end
+ws.CurrentCamera = cam
+env.camera = cam
 return ws
 end
 service_creators.ReplicatedStorage = function()
@@ -897,6 +1092,54 @@ return nil
 end
 return svc
 end
+service_creators.TweenService = function()
+local svc = { _service = "TweenService" }
+function svc:Create(inst, info, goal)
+if type(inst) ~= "table" or STATE[inst] == nil then
+error("TweenService:Create expects an instance", 2)
+end
+if type(info) ~= "table" then
+error("TweenService:Create expects a TweenInfo table", 2)
+end
+if type(goal) ~= "table" then
+error("TweenService:Create expects a goal table", 2)
+end
+local tw = {
+Instance = inst,
+TweenInfo = info,
+_goal = goal,
+_played = false,
+_cancelled = false,
+Completed = new_signal(),
+}
+function tw:Play()
+if tw._cancelled then
+return nil
+end
+tw._played = true
+local st = STATE[tw.Instance]
+if st ~= nil and not st.destroyed then
+for k, v in pairs(tw._goal) do
+pcall(function()
+tw.Instance[k] = v
+end)
+end
+end
+local _, errs = tw.Completed:Fire("Completed")
+report_signal_errs(env, errs)
+return nil
+end
+function tw:Cancel()
+tw._cancelled = true
+return nil
+end
+function tw:Pause()
+return nil
+end
+return tw
+end
+return svc
+end
 function env:get_service(name)
 if type(name) ~= "string" or name == "" then
 error("get_service expects a non-empty string", 2)
@@ -962,7 +1205,7 @@ end
 report_signal_errs(env, errs)
 return input
 end
-local function insert_delay(due, fn, args)
+local function insert_delay(due, fn, args, thread)
 local list = env._delays
 local pos = #list + 1
 for i = 1, #list do
@@ -971,7 +1214,9 @@ pos = i
 break
 end
 end
-table.insert(list, pos, { due = due, fn = fn, args = args })
+local item = { due = due, fn = fn, args = args, thread = thread, cancelled = false, ran = false }
+table.insert(list, pos, item)
+return item
 end
 local function run_due_delays()
 if env._in_delays then
@@ -988,9 +1233,12 @@ local ran = 0
 while #list > 0 and list[1].due <= env.now and ran < budget and env._delays == list do
 local item = table.remove(list, 1)
 ran = ran + 1
+if not item.cancelled then
+item.ran = true
 local ok, err = pcall(item.fn, unpack_(item.args, 1, item.args.n))
 if not ok then
 env.errors[#env.errors + 1] = { stage = "task", err = err }
+end
 end
 end
 if env._delays == list and #list > 0 and list[1].due <= env.now then
@@ -1018,14 +1266,28 @@ end
 if type(fn) ~= "function" then
 error("task.delay expects a function", 2)
 end
-insert_delay(env.now + t, fn, pack(...))
-return nil
+local co = coroutine.create(fn)
+local item = insert_delay(env.now + t, fn, pack(...), co)
+env._threads[co] = item
+return co
+end
+local function task_cancel(thread)
+if type(thread) ~= "thread" then
+error("task.cancel expects a thread", 2)
+end
+local item = env._threads[thread]
+if item == nil or item.cancelled or item.ran then
+return false
+end
+item.cancelled = true
+return true
 end
 local function tick_fn()
 return env.tick_base + env.now
 end
 env.task.wait = hookable(task_wait)
 env.task.delay = hookable(task_delay)
+env.task.cancel = task_cancel
 env.wait = env.task.wait
 env.tick = hookable(tick_fn)
 env.os = {
@@ -1034,6 +1296,15 @@ return math.floor(env.tick_base + env.now)
 end,
 clock = function()
 return env.now
+end,
+date = function(fmt, t)
+if fmt ~= nil and type(fmt) ~= "string" then
+error("os.date expects a format string", 2)
+end
+if t ~= nil and (type(t) ~= "number" or t ~= t) then
+error("os.date expects a numeric time", 2)
+end
+return host_os.date(fmt or "%c", t or math.floor(env.tick_base + env.now))
 end,
 }
 function env:advance(dt)
@@ -1224,6 +1495,173 @@ end
 env.warnings[#env.warnings + 1] = parts
 return nil
 end
+local function shallow_copy(t)
+local out = {}
+for k, v in pairs(t) do
+out[k] = v
+end
+return out
+end
+local g_string = shallow_copy(string)
+function g_string.split(s, sep, maxParts)
+if type(s) ~= "string" then
+error("string.split expects a string", 2)
+end
+if sep == nil then
+sep = ","
+end
+if type(sep) ~= "string" then
+error("string.split separator must be a string", 2)
+end
+if maxParts ~= nil and (type(maxParts) ~= "number" or maxParts ~= maxParts
+or maxParts < 0 or maxParts % 1 ~= 0) then
+error("string.split maxParts must be a non-negative integer", 2)
+end
+local out = {}
+if sep == "" then
+for i = 1, #s do
+out[i] = string.sub(s, i, i)
+end
+return out
+end
+local pos, cuts = 1, 0
+while maxParts == nil or cuts < maxParts do
+local a, b = string.find(s, sep, pos, true)
+if a == nil then
+break
+end
+out[#out + 1] = string.sub(s, pos, a - 1)
+pos = b + 1
+cuts = cuts + 1
+end
+out[#out + 1] = string.sub(s, pos)
+return out
+end
+local g_table = shallow_copy(table)
+function g_table.find(t, value, init)
+if type(t) ~= "table" then
+error("table.find expects a table", 2)
+end
+local i = init
+if i == nil then
+i = 1
+elseif type(i) ~= "number" or i ~= i then
+error("table.find init must be a number", 2)
+end
+if i < 1 then
+i = 1
+end
+for k = i, #t do
+if t[k] == value then
+return k
+end
+end
+return nil
+end
+function g_table.create(n, value)
+if type(n) ~= "number" or n ~= n or n < 0 or n % 1 ~= 0 then
+error("table.create expects a non-negative integer", 2)
+end
+local out = {}
+for i = 1, n do
+out[i] = value
+end
+return out
+end
+function g_table.clear(t)
+if type(t) ~= "table" then
+error("table.clear expects a table", 2)
+end
+for k in pairs(t) do
+t[k] = nil
+end
+return nil
+end
+local g_math = shallow_copy(math)
+function g_math.clamp(x, lo, hi)
+if type(x) ~= "number" or type(lo) ~= "number" or type(hi) ~= "number" then
+error("math.clamp expects numbers", 2)
+end
+if lo > hi then
+error("math.clamp: max must be greater than or equal to min", 2)
+end
+if x < lo then
+return lo
+end
+if x > hi then
+return hi
+end
+return x
+end
+function g_math.round(x)
+if type(x) ~= "number" then
+error("math.round expects a number", 2)
+end
+if x >= 0 then
+return math.floor(x + 0.5)
+end
+return math.ceil(x - 0.5)
+end
+function g_math.sign(x)
+if type(x) ~= "number" then
+error("math.sign expects a number", 2)
+end
+if x > 0 then
+return 1
+end
+if x < 0 then
+return -1
+end
+return 0
+end
+local enum_type_cache = {}
+local enum_items = {}  -- [enum_type] = { [name] = item }
+local enum_next = {}   -- [enum_type] = 下一个 Value
+local enum_item_mt = {
+__index = nil, -- 下面设置成自身，让 :IsA() 能被查到
+__tostring = function(self)
+return "Enum." .. self.EnumType.Name .. "." .. self.Name
+end,
+IsA = function(self, other)
+return other == self.EnumType
+end,
+}
+enum_item_mt.__index = enum_item_mt
+local enum_type_mt = {
+__index = function(self, k)
+if type(k) ~= "string" then
+return nil
+end
+local items = enum_items[self]
+local it = items[k]
+if it == nil then
+local v = enum_next[self]
+enum_next[self] = v + 1
+it = setmetatable({ Name = k, Value = v, EnumType = self }, enum_item_mt)
+items[k] = it
+end
+return it
+end,
+__tostring = function(self)
+return "Enum." .. rawget(self, "Name")
+end,
+}
+local Enum_mock = setmetatable({}, {
+__index = function(_, k)
+if type(k) ~= "string" then
+return nil
+end
+local t = enum_type_cache[k]
+if t == nil then
+t = setmetatable({ Name = k }, enum_type_mt)
+enum_type_cache[k] = t
+enum_items[t] = {}
+enum_next[t] = 0
+end
+return t
+end,
+})
+env.Enum = Enum_mock
 env.globals = {
 game = env.game,
 workspace = env:get_service("Workspace"),
@@ -1244,10 +1682,13 @@ hookmetamethod = env.hookmetamethod,
 getrawmetatable = env.getrawmetatable,
 restorefunction = env.restorefunction,
 setclipboard = env.setclipboard,
+Enum = Enum_mock,
 print = print,
-string = string,
-table = table,
-math = math,
+string = g_string,
+table = g_table,
+math = g_math,
+coroutine = coroutine,
+utf8 = utf8,
 pairs = pairs,
 ipairs = ipairs,
 next = next,
@@ -1273,6 +1714,7 @@ self.errors = {}
 self.instances = {}
 self._queue = {}
 self._head = 0
+self._threads = {}
 self._gc = {}
 self._delays = {}
 self._hooks = {}
@@ -1300,6 +1742,8 @@ clear_signal(st.changed)
 clear_signal(st.child_added)
 clear_signal(st.child_removed)
 clear_signal(st.attr_changed)
+clear_signal(st.ancestry_changed)
+clear_signal(st.destroying)
 for _, sig in pairs(st.attr_signals) do
 clear_signal(sig)
 end
@@ -1985,9 +2429,9 @@ check("svc/runservice_is_client", rsvc:IsClient() == true and rsvc:IsServer() ==
 check("svc/runservice_is_studio", rsvc:IsStudio() == false)
 local uis = g:GetService("UserInputService")
 eq("svc/uis_focused_nil", uis:GetFocusedTextBox(), nil)
-local unk = g:GetService("TweenService")
-check("svc/unknown_stub", unk._stub == true and unk.Name == "TweenService")
-eq("svc/unknown_singleton", g:GetService("TweenService"), unk)
+local unk = g:GetService("TeleportService")
+check("svc/unknown_stub", unk._stub == true and unk.Name == "TeleportService")
+eq("svc/unknown_singleton", g:GetService("TeleportService"), unk)
 check("svc/bad_empty", (raises(function() g:GetService("") end)))
 check("svc/bad_type", (raises(function() g:GetService(nil) end)))
 eq("svc/register", env:register_service("Custom", { Name = "Custom" }), g:GetService("Custom"))
@@ -3158,6 +3602,424 @@ eq("selfcheck5/flush_budget_flag_true", env_f.flush_truncated, true)
 eq("selfcheck5/flush_explicit_ran", env_f:flush(1), 1)
 eq("selfcheck5/flush_explicit_flag_false", env_f.flush_truncated, false)
 eq("selfcheck5/flush_budget_rest", env_f:flush(), 2)
+end
+do
+local e = M.new()
+local g = e.globals
+local chunk = load("return type(string.split)..':'..type(typeof)..':'..type(warn)", "t", "t", g)
+eq("selfcheck6A/chunk_env_load", chunk ~= nil and select(2, pcall(chunk)) or "nil",
+"function:function:function")
+local c2 = load("local d = os.date('%Y') return type(d)..':'..type(table)..':'..type(Enum.KeyCode.E)", "t", "t", g)
+eq("selfcheck6A/chunk_os_enum", c2 ~= nil and select(2, pcall(c2)) or "nil", "string:table:table")
+eq("selfcheck6A/chunk_env_isolated", select(2, pcall(load("return x", "t", "t", {}))), nil)
+check("selfcheck6A/os_fields", type(e.os.time) == "function" and type(e.os.clock) == "function"
+and type(e.os.date) == "function")
+eq("selfcheck6A/os_time", e.os.time(), math.floor(e.tick_base))
+e:advance(1.5)
+eq("selfcheck6A/os_clock", e.os.clock(), 1.5)
+eq("selfcheck6A/os_time_after_advance", e.os.time(), math.floor(e.tick_base + 1.5))
+eq("selfcheck6A/os_date_year", e.os.date("%Y", 1700000000), os.date("%Y", 1700000000))
+eq("selfcheck6A/os_date_now_default", e.os.date("%Y-%m-%d", e.os.time()),
+os.date("%Y-%m-%d", math.floor(e.tick_base + e.now)))
+check("selfcheck6A/os_date_fmt_err", (raises(function() e.os.date(1) end)))
+check("selfcheck6A/os_date_time_err", (raises(function() e.os.date("%Y", "x") end)))
+check("selfcheck6A/os_date_nan_err", (raises(function() e.os.date("%Y", 0 / 0) end)))
+local sp = g.string.split
+local p1 = sp("a,b,c")
+check("selfcheck6A/split_default", #p1 == 3 and p1[1] == "a" and p1[2] == "b" and p1[3] == "c")
+local p2 = sp("a::b::c", "::")
+check("selfcheck6A/split_multi", #p2 == 3 and p2[2] == "b")
+local p3 = sp("a,b,c", ",", 1)
+check("selfcheck6A/split_maxparts", #p3 == 2 and p3[2] == "b,c")
+local p4 = sp("abc", "")
+check("selfcheck6A/split_empty_sep", #p4 == 3 and p4[1] == "a" and p4[3] == "c")
+local p5 = sp("abc", ",")
+check("selfcheck6A/split_no_sep", #p5 == 1 and p5[1] == "abc")
+local p6 = sp("a.b", ".") -- 字面量分隔符，不是模式匹配
+check("selfcheck6A/split_literal", #p6 == 2 and p6[1] == "a" and p6[2] == "b")
+local p7 = sp("x=a", "=")
+check("selfcheck6A/split_plain_find", p7[2] == "a")
+check("selfcheck6A/split_err_str", (raises(function() sp(1) end)))
+check("selfcheck6A/split_err_sep", (raises(function() sp("a", 1) end)))
+check("selfcheck6A/split_err_max", (raises(function() sp("a", ",", -1) end)))
+local tf = g.table.find
+eq("selfcheck6A/find_hit", tf({ "a", "b", "c" }, "b"), 2)
+eq("selfcheck6A/find_miss", tf({ "a" }, "z"), nil)
+eq("selfcheck6A/find_init", tf({ "a", "b", "a" }, "a", 2), 3)
+eq("selfcheck6A/find_nil_value", tf({ "a", nil, "b" }, "b"), 3)
+check("selfcheck6A/find_err_table", (raises(function() tf("x", 1) end)))
+check("selfcheck6A/find_err_init", (raises(function() tf({}, 1, "x") end)))
+local cr = g.table.create(3, "x")
+check("selfcheck6A/table_create", #cr == 3 and cr[1] == "x" and cr[3] == "x")
+check("selfcheck6A/table_create_err", (raises(function() g.table.create(-1) end)))
+local ct = { a = 1, b = 2 }
+g.table.clear(ct)
+eq("selfcheck6A/table_clear", next(ct), nil)
+check("selfcheck6A/table_clear_err", (raises(function() g.table.clear(1) end)))
+local mc = g.math.clamp
+eq("selfcheck6A/clamp_hi", mc(5, 1, 3), 3)
+eq("selfcheck6A/clamp_lo", mc(-2, 0, 3), 0)
+eq("selfcheck6A/clamp_mid", mc(2, 0, 3), 2)
+check("selfcheck6A/clamp_err_range", (raises(function() mc(1, 5, 2) end)))
+check("selfcheck6A/clamp_err_type", (raises(function() mc("x", 1, 2) end)))
+eq("selfcheck6A/round_pos", g.math.round(2.5), 3)
+eq("selfcheck6A/round_neg", g.math.round(-2.5), -3)
+eq("selfcheck6A/round_down", g.math.round(2.4), 2)
+eq("selfcheck6A/sign_pos", g.math.sign(4), 1)
+eq("selfcheck6A/sign_neg", g.math.sign(-4), -1)
+eq("selfcheck6A/sign_zero", g.math.sign(0), 0)
+check("selfcheck6A/stdlib_isolated", g.string ~= string and rawget(string, "split") == nil
+and rawget(table, "find") == nil and rawget(math, "clamp") == nil
+and g.string.sub == string.sub and g.table.insert == table.insert and g.math.floor == math.floor)
+check("selfcheck6A/globals_no_pollute", g.game == e.game and g.Instance == e.Instance
+and g.workspace == e.game:GetService("Workspace") and getmetatable(g) == nil
+and rawget(g, "__index") == nil and g.io == nil and g.loadstring == nil
+and g.dofile == nil and g.require == nil and g.load == nil)
+local en = g.Enum
+check("selfcheck6A/enum_present", en ~= nil and e.Enum == en)
+local kc = en.KeyCode
+check("selfcheck6A/enum_type", kc ~= nil and kc.Name == "KeyCode")
+local ke = kc.E
+check("selfcheck6A/enum_item", ke ~= nil and ke.Name == "E" and type(ke.Value) == "number"
+and ke.EnumType == kc)
+check("selfcheck6A/enum_same_item", kc.E == kc.E and kc.E ~= kc.F)
+check("selfcheck6A/enum_reuse_type", en.KeyCode == kc)
+check("selfcheck6A/enum_isa", ke:IsA(kc) == true and ke:IsA(en.UserInputType) == false)
+eq("selfcheck6A/enum_item_tostring", tostring(ke), "Enum.KeyCode.E")
+eq("selfcheck6A/enum_type_tostring", tostring(kc), "Enum.KeyCode")
+check("selfcheck6A/enum_other_env_isolated", M.new().Enum.KeyCode.E ~= ke)
+check("selfcheck6A/coroutine_table", type(g.coroutine) == "table" and type(g.coroutine.create) == "function")
+end
+do
+local e = M.new()
+local g = e.game
+local names = { "Players", "Workspace", "ReplicatedStorage", "RunService", "UserInputService" }
+for _, n in ipairs(names) do
+local a = g:GetService(n)
+local b = g:GetService(n)
+check("selfcheck6B/service_same_" .. n, a == b and g[n] == a and g:GetService(n) ~= nil)
+end
+check("selfcheck6B/unknown_stub", g:GetService("TeleportService")._stub == true
+and g:GetService("TeleportService") == g:GetService("TeleportService")
+and g:GetService("TeleportService").Name == "TeleportService")
+check("selfcheck6B/service_err_empty", (raises(function() g:GetService("") end)))
+check("selfcheck6B/service_err_nil", (raises(function() g:GetService(nil) end)))
+check("selfcheck6B/service_err_type", (raises(function() g:GetService(1) end)))
+local players = g:GetService("Players")
+check("selfcheck6B/players_localplayer", players.LocalPlayer ~= nil
+and players.LocalPlayer.Name == "LocalPlayer" and players.LocalPlayer.DisplayName == "LocalPlayer"
+and players.LocalPlayer.UserId == 1 and players.LocalPlayer:IsA("Player"))
+local list = players:GetPlayers()
+check("selfcheck6B/players_list", #list == 1 and list[1] == players.LocalPlayer)
+local char = e.Instance.new("Model")
+local hum = e.Instance.new("Part")
+hum.Parent = char
+check("selfcheck6B/players_from_character", players:GetPlayerFromCharacter(players.LocalPlayer) == players.LocalPlayer
+and players:GetPlayerFromCharacter(char) == nil)
+local ws = g:GetService("Workspace")
+local cam = ws.CurrentCamera
+check("selfcheck6B/camera_exists", cam ~= nil and cam.ClassName == "Camera"
+and cam:IsA("Camera") and cam:IsA("PVInstance") and cam:IsA("Instance")
+and e.camera == cam)
+check("selfcheck6B/camera_cframe", type(cam.CFrame) == "table" and type(cam.CFrame.Position) == "table"
+and type(cam.Position) == "table")
+cam.Position = { X = 1, Y = 2, Z = 3 }
+check("selfcheck6B/camera_position_set", cam.Position.X == 1 and cam.Position.Y == 2 and cam.Position.Z == 3)
+cam:LookAt({ X = 10, Y = 20, Z = 30 })
+check("selfcheck6B/camera_lookat", cam.CFrame.lookAt.X == 10 and cam.CFrame.Position.Z == 3)
+check("selfcheck6B/camera_lookat_err", (raises(function() cam:LookAt("x") end)))
+local tracked = false
+for i = 1, #e.instances do
+if e.instances[i] == cam then
+tracked = true
+end
+end
+check("selfcheck6B/camera_not_tracked", tracked == false and #e.instances == 2)
+local rs = g:GetService("RunService")
+check("selfcheck6B/runservice_flags", rs:IsClient() == true and rs:IsServer() == false
+and rs:IsStudio() == false and rs:IsRunning() == true)
+check("selfcheck6B/runservice_signals", rs.Heartbeat ~= nil and rs.RenderStepped ~= nil and rs.Stepped ~= nil
+and type(rs.BindToRenderStep) == "function" and type(rs.UnbindFromRenderStep) == "function")
+local uis = g:GetService("UserInputService")
+check("selfcheck6B/uis_fields", uis.InputBegan ~= nil and uis.InputEnded ~= nil and uis.InputChanged ~= nil
+and type(uis.IsKeyDown) == "function" and type(uis.GetFocusedTextBox) == "function"
+and uis.MouseEnabled == true and uis.TouchEnabled == false and uis.KeyboardEnabled == true)
+e:reset()
+check("selfcheck6B/reset_keeps_camera", g:GetService("Workspace") == ws
+and g:GetService("Workspace").CurrentCamera == cam and e:get_service("Players") == players)
+end
+do
+local e = M.new()
+local I = e.Instance
+local box1 = I.new("Folder")
+box1.Name = "Box1"
+local box2 = I.new("Folder")
+box2.Name = "Box2"
+local child = I.new("Part")
+child.Name = "Child"
+local grand = I.new("Part")
+grand.Name = "Grand"
+grand.Parent = child
+child.Parent = box1
+check("selfcheck6C/readonly_ancestry", (raises(function() child.AncestryChanged = 1 end)))
+check("selfcheck6C/readonly_destroying", (raises(function() child.Destroying = 1 end)))
+check("selfcheck6C/signals_exist", child.AncestryChanged ~= nil and child.Destroying ~= nil
+and type(child.AncestryChanged.Connect) == "function"
+and child.AncestryChanged ~= box1.AncestryChanged)
+local log = {}
+box1.ChildRemoved:Connect(function(inst) log[#log + 1] = "ChildRemoved:" .. inst.Name end)
+box2.ChildAdded:Connect(function(inst) log[#log + 1] = "ChildAdded:" .. inst.Name end)
+child:GetPropertyChangedSignal("Parent"):Connect(function()
+log[#log + 1] = "ParentSignal"
+end)
+child.Changed:Connect(function(p) log[#log + 1] = "Changed:" .. tostring(p) end)
+local anc = {}
+child.AncestryChanged:Connect(function(inst, p)
+anc[#anc + 1] = inst.Name .. ">" .. (p ~= nil and p.Name or "nil")
+end)
+grand.AncestryChanged:Connect(function(inst, p)
+anc[#anc + 1] = "g:" .. inst.Name .. ">" .. (p ~= nil and p.Name or "nil")
+end)
+child.Parent = box2
+eq("selfcheck6C/reparent_order",
+table.concat(log, ","), "ChildRemoved:Child,ChildAdded:Child,ParentSignal,Changed:Parent")
+eq("selfcheck6C/ancestry_fires", table.concat(anc, ","), "Child>Box2,g:Grand>Box2")
+anc = {}
+child.Parent = nil
+eq("selfcheck6C/ancestry_detach", table.concat(anc, ","), "Child>nil,g:Grand>nil")
+child.Parent = box2
+anc = {}
+local tid = 0
+local conn = child.AncestryChanged:Connect(function() tid = tid + 1 end)
+child.Parent = box2
+eq("selfcheck6C/same_parent_no_ancestry", tid, 0)
+conn.Disconnect()
+local p = I.new("Part")
+eq("selfcheck6C/tag_empty", #p:GetTags(), 0)
+check("selfcheck6C/tag_has_false", p:HasTag("x") == false)
+p:AddTag("b")
+p:AddTag("a")
+p:AddTag("a")
+local tags = p:GetTags()
+check("selfcheck6C/tags_sorted", #tags == 2 and tags[1] == "a" and tags[2] == "b" and p:HasTag("a"))
+p:RemoveTag("a")
+check("selfcheck6C/tag_removed", p:HasTag("a") == false and #p:GetTags() == 1 and p:GetTags()[1] == "b")
+p:RemoveTag("nope")
+eq("selfcheck6C/tag_remove_noop", #p:GetTags(), 1)
+check("selfcheck6C/tag_add_err_empty", (raises(function() p:AddTag("") end)))
+check("selfcheck6C/tag_add_err_type", (raises(function() p:AddTag(1) end)))
+check("selfcheck6C/tag_has_err", (raises(function() p:HasTag(nil) end)))
+check("selfcheck6C/tag_remove_err", (raises(function() p:RemoveTag("") end)))
+local clone = p:Clone()
+check("selfcheck6C/clone_tags", clone:HasTag("b") and #clone:GetTags() == 1)
+clone:AddTag("c")
+check("selfcheck6C/clone_tags_independent", p:HasTag("c") == false and clone:HasTag("c"))
+local holder = I.new("Folder")
+local k1, k2 = I.new("Part"), I.new("Part")
+local k1kid = I.new("Part")
+k1kid.Parent = k1
+k1.Parent = holder
+k2.Parent = holder
+holder:ClearAllChildren()
+check("selfcheck6C/clear_all_children", #holder:GetChildren() == 0 and k1:IsDestroyed()
+and k2:IsDestroyed() and k1kid:IsDestroyed() and holder:IsDestroyed() == false)
+check("selfcheck6C/add_tag_destroyed_err", (raises(function() k1:AddTag("x") end)))
+local par = I.new("Folder")
+par.Name = "Par"
+local ch = I.new("Part")
+ch.Name = "Ch"
+ch.Parent = par
+local chkid = I.new("Part")
+chkid.Name = "Kid"
+chkid.Parent = ch
+local dlog = {}
+par.Destroying:Connect(function() dlog[#dlog + 1] = "D:Par" end)
+ch.Destroying:Connect(function() dlog[#dlog + 1] = "D:Ch" end)
+chkid.Destroying:Connect(function() dlog[#dlog + 1] = "D:Kid" end)
+ch.AncestryChanged:Connect(function(inst, np)
+dlog[#dlog + 1] = "A:Ch:" .. tostring(np)
+end)
+chkid.AncestryChanged:Connect(function(inst, np)
+dlog[#dlog + 1] = "A:Kid:" .. tostring(np)
+end)
+par:Destroy()
+eq("selfcheck6C/destroy_signal_order", table.concat(dlog, ","),
+"D:Par,D:Ch,D:Kid,A:Kid:nil,A:Ch:nil")
+check("selfcheck6C/destroy_signals_cleared", ch.Destroying:Count() == 0
+and ch.AncestryChanged:Count() == 0 and chkid.Destroying:Count() == 0
+and chkid.AncestryChanged:Count() == 0)
+check("selfcheck6C/destroy_parent_detached", #par:GetChildren() == 0 and ch:IsDestroyed()
+and chkid:IsDestroyed() and ch.Parent == nil)
+end
+do
+local e = M.new()
+local ran = {}
+local co = e.task.spawn(function(x, y) ran[#ran + 1] = x .. y end, "a", "b")
+check("selfcheck6D/spawn_returns_thread", type(co) == "thread")
+eq("selfcheck6D/spawn_queued", e:pending(), 1)
+e:flush()
+check("selfcheck6D/spawn_ran", #ran == 1 and ran[1] == "ab")
+check("selfcheck6D/cancel_after_ran", e.task.cancel(co) == false)
+check("selfcheck6D/cancel_err_type", (raises(function() e.task.cancel("x") end)))
+check("selfcheck6D/cancel_err_nil", (raises(function() e.task.cancel(nil) end)))
+check("selfcheck6D/cancel_unknown_thread", e.task.cancel(coroutine.create(function() end)) == false)
+local hit = 0
+local co2 = e.task.spawn(function() hit = hit + 1 end)
+check("selfcheck6D/cancel_returns_true", e.task.cancel(co2) == true)
+check("selfcheck6D/cancel_twice_false", e.task.cancel(co2) == false)
+e:flush()
+eq("selfcheck6D/cancelled_spawn_skipped", hit, 0)
+eq("selfcheck6D/cancelled_queue_drained", e:pending(), 0)
+local co3 = e.task.defer(function() hit = hit + 10 end)
+check("selfcheck6D/defer_is_thread", type(co3) == "thread")
+e:flush()
+eq("selfcheck6D/defer_ran", hit, 10)
+local d1, d2 = 0, 0
+local t1 = e.task.delay(5, function() d1 = d1 + 1 end)
+check("selfcheck6D/delay_returns_thread", type(t1) == "thread")
+e:advance(4)
+eq("selfcheck6D/delay_not_due", d1, 0)
+check("selfcheck6D/cancel_pending_delay", e.task.cancel(t1) == true)
+e:advance(2)
+eq("selfcheck6D/delay_cancelled", d1, 0)
+local t2 = e.task.delay(1, function() d2 = d2 + 1 end)
+e:advance(1)
+eq("selfcheck6D/delay_fired", d2, 1)
+check("selfcheck6D/cancel_fired_delay", e.task.cancel(t2) == false)
+local t3 = e.task.delay(10, function() end)
+e:reset()
+check("selfcheck6D/reset_clears_threads", e.task.cancel(t3) == false)
+end
+do
+local e = M.new()
+local g = e.globals
+local function contains(s, needle)
+return type(s) == "string" and string.find(s, needle, 1, true) ~= nil
+end
+local ok_bad, err_bad = pcall(e.hookfunction, print, function() end)
+check("selfcheck6E/unhookable_err", (not ok_bad)
+and contains(err_bad, "hookfunction: target is not a hookable mock API function"))
+local ok_bad2, err_bad2 = pcall(e.hookfunction, function() end, function() end)
+check("selfcheck6E/unhookable_plain_fn_err", (not ok_bad2)
+and contains(err_bad2, "hookfunction: target is not a hookable mock API function"))
+local ok_bad3, err_bad3 = pcall(e.hookfunction, e.tick, 123)
+check("selfcheck6E/hook_not_function_err", (not ok_bad3)
+and contains(err_bad3, "hookfunction expects a function hook"))
+local real_tick = e.tick()
+local hookA = function() return 111 end
+local hookB = function() return 222 end
+local prev1 = e.hookfunction(e.tick, hookA)
+check("selfcheck6E/hook_returns_old", prev1 ~= hookA and type(prev1) == "function")
+eq("selfcheck6E/hook_effect", e.tick(), 111)
+local prev2 = e.hookfunction(e.tick, hookB)
+eq("selfcheck6E/hook_chain_old", prev2, hookA)
+eq("selfcheck6E/hook_chain_effect", e.tick(), 222)
+eq("selfcheck6E/restore_ok", e.restorefunction(hookB), true)
+check("selfcheck6E/restore_back", type(e.tick()) == "number" and e.tick() >= real_tick)
+check("selfcheck6E/restore_old_hook_false", e.restorefunction(hookA) == false)
+local hookNew = function(cls) return "stub-new:" .. tostring(cls) end
+e.hookfunction(e.Instance.new, hookNew)
+eq("selfcheck6E/hook_instance_new", e.Instance.new("Part"), "stub-new:Part")
+e.restorefunction(hookNew)
+check("selfcheck6E/restore_instance_new", e.Instance.new("Part").ClassName == "Part")
+check("selfcheck6E/getgenv_same_table", e.getgenv() == e.shared)
+e.getgenv().flag = "gg"
+eq("selfcheck6E/getgenv_write_visible", e.shared.flag, "gg")
+e.shared.flag2 = 7
+eq("selfcheck6E/shared_write_visible", e.getgenv().flag2, 7)
+local inst = e.Instance.new("Part")
+inst.Name = "MT"
+eq("selfcheck6E/getrawmetatable", e.getrawmetatable(inst), getmetatable(inst))
+e.setclipboard("abc")
+eq("selfcheck6E/setclipboard", e.clipboard, "abc")
+local gc = e.getgc()
+check("selfcheck6E/getgc_list", type(gc) == "table" and #gc >= 1)
+local e2 = M.new()
+local o = setmetatable({}, { __index = function() return "base" end })
+local old_idx = e.hookmetamethod(o, "__index", function() return "h1" end)
+check("selfcheck6E/mt_old_fn", type(old_idx) == "function")
+eq("selfcheck6E/mt_effect1", o.anything, "h1")
+local old2 = e.hookmetamethod(o, "__index", function() return "h2" end)
+check("selfcheck6E/mt_old_is_fn", type(old2) == "function" and old2 ~= old_idx)
+eq("selfcheck6E/mt_effect2", o.anything, "h2")
+eq("selfcheck6E/mt_hooks_count", #e._mthooks, 2)
+e:reset()
+eq("selfcheck6E/mt_reset_restores", o.anything, "base")
+eq("selfcheck6E/mt_reset_clears", #e._mthooks, 0)
+local e3, e4 = M.new(), M.new()
+local x3, x4 = e3.Instance.new("Part"), e4.Instance.new("Part")
+x3.Name, x4.Name = "X3", "X4"
+e3.hookmetamethod(x3, "__index", function() return "hooked" end)
+eq("selfcheck6E/mt_env_local", x3.Foo, "hooked")
+eq("selfcheck6E/mt_env_other_ok", x4.Name, "X4")
+eq("selfcheck6E/mt_env_other_method", x4:IsA("Part"), true)
+check("selfcheck6E/mt_mtables_differ", e3.getrawmetatable(x3) ~= e4.getrawmetatable(x4))
+end
+do
+local e = M.new()
+local ts = e.game:GetService("TweenService")
+check("selfcheck6F/tween_service", ts ~= nil and ts._stub == nil and type(ts.Create) == "function")
+local part = e.Instance.new("Part")
+part.Name = "T"
+local done = {}
+local tw = ts:Create(part, { Time = 1 }, { Name = "Tw", Transparency = 0.5 })
+check("selfcheck6F/tween_shape", tw ~= nil and tw.Instance == part and tw.Completed ~= nil
+and type(tw.Play) == "function" and type(tw.Cancel) == "function" and type(tw.Pause) == "function")
+tw.Completed:Connect(function(state) done[#done + 1] = state end)
+tw:Play()
+eq("selfcheck6F/tween_play_applies", part.Name, "Tw")
+eq("selfcheck6F/tween_play_prop", part.Transparency, 0.5)
+check("selfcheck6F/tween_completed", #done == 1 and done[1] == "Completed")
+local tw2 = ts:Create(part, {}, { Name = "Late" })
+local done2 = 0
+tw2.Completed:Connect(function() done2 = done2 + 1 end)
+tw2:Cancel()
+tw2:Play()
+eq("selfcheck6F/tween_cancel_no_apply", part.Name, "Tw")
+eq("selfcheck6F/tween_cancel_no_completed", done2, 0)
+check("selfcheck6F/tween_pause", tw2:Pause() == nil)
+check("selfcheck6F/tween_bad_inst", (raises(function() ts:Create(1, {}, {}) end)))
+check("selfcheck6F/tween_bad_info", (raises(function() ts:Create(part, 1, {}) end)))
+check("selfcheck6F/tween_bad_goal", (raises(function() ts:Create(part, {}, 1) end)))
+local tw3 = ts:Create(part, {}, { ClassName = "X" })
+check("selfcheck6F/tween_play_skips_readonly", tw3:Play() == nil and part.ClassName == "Part")
+local re = e.Instance.new("RemoteEvent")
+re.Name = "RE"
+local got = {}
+re.OnServerEvent:Connect(function(pl, a, b)
+got[#got + 1] = "S:" .. tostring(pl and pl.Name) .. ":" .. tostring(a) .. ":" .. tostring(b)
+end)
+re.OnClientEvent:Connect(function(a) got[#got + 1] = "C:" .. tostring(a) end)
+check("selfcheck6F/remote_event_api", type(re.FireServer) == "function"
+and type(re.FireClient) == "function" and type(re.FireAllClients) == "function"
+and re.OnClientEvent ~= nil and re.OnServerEvent ~= nil)
+re:FireServer("x", 1)
+eq("selfcheck6F/remote_event_fireserver", got[1], "S:LocalPlayer:x:1")
+re:FireClient(nil, "y")
+eq("selfcheck6F/remote_event_fireclient", got[2], "C:y")
+re:FireAllClients("z")
+eq("selfcheck6F/remote_event_fireall", got[3], "C:z")
+check("selfcheck6F/remote_event_isa", re:IsA("RemoteEvent") and re:IsA("Instance"))
+local re2 = e.Instance.new("RemoteEvent")
+re2:Destroy()
+check("selfcheck6F/remote_event_destroyed_err", (raises(function() re2:FireServer("a") end)))
+local rf = e.Instance.new("RemoteFunction")
+eq("selfcheck6F/remote_function_no_cb", rf:InvokeServer(1), nil)
+rf.OnServerInvoke = function(player, a, b) return tostring(a * b) .. ":" .. player.Name end
+eq("selfcheck6F/remote_function_invoke_server", rf:InvokeServer(3, 4), "12:LocalPlayer")
+eq("selfcheck6F/remote_function_invoke_client_nil", rf:InvokeClient(nil, 1), nil)
+rf.OnClientInvoke = function(a) return a * 2 end
+eq("selfcheck6F/remote_function_invoke_client", rf:InvokeClient(nil, 5), 10)
+check("selfcheck6F/remote_function_isa", rf:IsA("RemoteFunction"))
+local ty = e.globals.typeof
+eq("selfcheck6F/typeof_instance", ty(part), "Instance")
+eq("selfcheck6F/typeof_table", ty({}), "table")
+eq("selfcheck6F/typeof_func", ty(print), "function")
+eq("selfcheck6F/typeof_nil", ty(nil), "nil")
+local before = #e.warnings
+e.globals.warn("w", 1)
+check("selfcheck6F/warn_recorded", #e.warnings == before + 1
+and e.warnings[#e.warnings][1] == "w" and e.warnings[#e.warnings][2] == "1")
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
