@@ -82,6 +82,7 @@ end
 end
 end
 local ENV_MT_OWNER = setmetatable({}, { __mode = "k" })
+local ENUM_MT_KIND = setmetatable({}, { __mode = "k" })
 local function same_value(a, b)
 if a == b then
 return true
@@ -459,12 +460,14 @@ return false
 end
 function inst_methods:Destroy()
 local st = STATE[self]
-if st.destroyed then
+if st.destroyed or st.destroying_now then
 return nil
 end
-st.destroyed = true
+st.destroying_now = true
 local _, derrs = st.destroying:Fire()
 report_signal_errs(st.env, derrs)
+st.destroying_now = false
+st.destroyed = true
 local snapshot = {}
 for i = 1, #st.children do
 snapshot[i] = st.children[i]
@@ -762,6 +765,8 @@ env.gc_truncated = false -- 上一次 getgc 是否撞到上限
 env.gc_limit = opts.gc_limit or 50000 -- getgc 最多收多少个表（默认 50000，可调小来测截断）
 local shared = {}
 env.shared = shared
+local enum_item_mt, enum_type_mt
+local normalize_key -- 定义在 press_key 上方，UserInputService 里先引用
 local function hookable(fn)
 local proxy
 proxy = function(...)
@@ -794,6 +799,11 @@ if type(res) == "string" then
 status, resp_body = 200, res
 elseif type(res) == "table" then
 status = res.status or 200
+if type(status) ~= "number" or status ~= status or status == math.huge
+or status == -math.huge or status % 1 ~= 0
+or status < 100 or status > 599 then
+error("mock_env: handler result.status must be an integer 100-599", 2)
+end
 resp_body = res.body
 if type(resp_body) ~= "string" then
 error("mock_env: handler result.body must be a string", 2)
@@ -935,6 +945,15 @@ error("Instance.new expects a non-empty class name", 2)
 end
 if parent ~= nil and (type(parent) ~= "table" or STATE[parent] == nil) then
 error("Instance.new expects an Instance or nil as second argument", 2)
+end
+if parent ~= nil then
+local pst = STATE[parent]
+if pst.env ~= env then
+error("Instance.new: cannot parent an instance from another mock environment", 2)
+end
+if pst.destroyed then
+error("Instance.new: cannot parent to a destroyed instance", 2)
+end
 end
 local inst = make_instance(class_name, false)
 if env.on_instance ~= nil then
@@ -1106,6 +1125,13 @@ end
 if type(prio) ~= "number" or prio ~= prio or prio == math.huge or prio == -math.huge then
 error("BindToRenderStep expects a finite number priority", 2)
 end
+local kept = {}
+for i = 1, #self._bound do
+if self._bound[i].name ~= name then
+kept[#kept + 1] = self._bound[i]
+end
+end
+self._bound = kept
 self._bind_seq = (self._bind_seq or 0) + 1
 self._bound[#self._bound + 1] = {
 name = name,
@@ -1141,7 +1167,7 @@ TouchEnabled = false,
 KeyboardEnabled = true,
 }
 function svc:IsKeyDown(key)
-return env._keys[key] == true
+return env._keys[normalize_key(key, "IsKeyDown")] == true
 end
 function svc:GetFocusedTextBox()
 return nil
@@ -1240,10 +1266,21 @@ end
 return nil
 end,
 })
-function env:press_key(key, down)
-if type(key) ~= "string" or key == "" then
-error("press_key expects a non-empty key name", 2)
+normalize_key = function(key, fname)
+if type(key) == "string" then
+if key == "" then
+error(fname .. " expects a non-empty key name", 2)
 end
+return key
+end
+if type(key) == "table" and getmetatable(key) == enum_item_mt
+and key.EnumType ~= nil and key.EnumType.Name == "KeyCode" then
+return key.Name
+end
+error(fname .. " expects a non-empty key name", 2)
+end
+function env:press_key(key, down)
+key = normalize_key(key, "press_key")
 if down ~= nil and type(down) ~= "boolean" then
 error("press_key down must be a boolean", 2)
 end
@@ -1513,7 +1550,11 @@ function env.getrawmetatable(obj)
 if obj == nil then
 error("getrawmetatable expects an object", 2)
 end
-return getmetatable(obj)
+local mt = getmetatable(obj)
+if mt ~= nil and HOST_MTS[mt] then
+error("getrawmetatable: cannot expose a host shared metatable", 2)
+end
+return mt
 end
 function env.hookmetamethod(obj, name, hook)
 if obj == nil then
@@ -1552,18 +1593,17 @@ env.clipboard = text
 env.clipboard_writes = env.clipboard_writes + 1
 return nil
 end)
-local enum_item_mt, enum_type_mt  -- 下面 Enum 段填充；typeof 要按元表认出 EnumItem / Enum
 local function typeof_fn(v)
 if type(v) == "table" then
 if STATE[v] ~= nil then
 return "Instance"
 end
 local mt = getmetatable(v)
-if mt ~= nil and mt == enum_item_mt then
-return "EnumItem"
+if mt ~= nil then
+local kind = ENUM_MT_KIND[mt]
+if kind ~= nil then
+return kind
 end
-if mt ~= nil and mt == enum_type_mt then
-return "Enum"
 end
 end
 return type(v)
@@ -1596,8 +1636,8 @@ end
 if type(sep) ~= "string" then
 error("string.split separator must be a string", 2)
 end
-if maxParts ~= nil and (type(maxParts) ~= "number" or maxParts ~= maxParts
-or maxParts < 0 or maxParts % 1 ~= 0) then
+if maxParts ~= nil and maxParts ~= math.huge and (type(maxParts) ~= "number"
+or maxParts ~= maxParts or maxParts < 0 or maxParts % 1 ~= 0) then
 error("string.split maxParts must be a non-negative integer", 2)
 end
 local out = {}
@@ -1729,6 +1769,8 @@ __tostring = function(self)
 return "Enum." .. rawget(self, "Name")
 end,
 }
+ENUM_MT_KIND[enum_item_mt] = "EnumItem"
+ENUM_MT_KIND[enum_type_mt] = "Enum"
 local Enum_mock = setmetatable({}, {
 __index = function(_, k)
 if type(k) ~= "string" then
@@ -4192,6 +4234,135 @@ local nchild = e.Instance.new("Part", np)
 check("selfcheck7/new_parent_arg", nchild.Parent == np and #np:GetChildren() == 1)
 check("selfcheck7/new_parent_bad", (raises(function() e.Instance.new("Part", 5) end)))
 check("selfcheck7/new_parent_nil_ok", e.Instance.new("Part", nil).Parent == nil)
+end
+do
+local e = M.new()
+local rok, rerr = raises(function() e.getrawmetatable("abc") end)
+check("selfcheck8/rawmt_string_rejected", rok
+and string.find(rerr, "host shared metatable", 1, true) ~= nil)
+local rok2 = raises(function() e.getrawmetatable(setmetatable({}, getmetatable(""))) end)
+check("selfcheck8/rawmt_host_mt_table_rejected", rok2)
+eq("selfcheck8/rawmt_host_mt_untouched", getmetatable("").__mock_polluted, nil)
+eq("selfcheck8/rawmt_plain_table_nil", e.getrawmetatable({}), nil)
+local rmt_inst = e.Instance.new("Part")
+check("selfcheck8/rawmt_instance_ok", e.getrawmetatable(rmt_inst) == getmetatable(rmt_inst))
+local ocalls = 0
+local oe = M.new({ on_instance = function() ocalls = ocalls + 1 end })
+local other = M.new()
+local op = other.Instance.new("Part")
+local n0 = #oe.instances
+local c0 = ocalls
+local ok_cross, err_cross8 = raises(function() oe.Instance.new("Part", op) end)
+check("selfcheck8/new_cross_env_rejected", ok_cross
+and string.find(err_cross8, "another mock environment", 1, true) ~= nil)
+eq("selfcheck8/new_cross_env_no_orphan", #oe.instances, n0)
+eq("selfcheck8/new_cross_env_no_callback", ocalls, c0)
+local dead = oe.Instance.new("Part")
+dead:Destroy()
+local n1 = #oe.instances
+local c1 = ocalls
+local ok_dead, err_dead8 = raises(function() oe.Instance.new("Part", dead) end)
+check("selfcheck8/new_destroyed_parent_rejected", ok_dead
+and string.find(err_dead8, "destroyed", 1, true) ~= nil)
+eq("selfcheck8/new_destroyed_no_orphan", #oe.instances, n1)
+eq("selfcheck8/new_destroyed_no_callback", ocalls, c1)
+local pfolder = oe.Instance.new("Folder")
+local n2 = #oe.instances
+local c2 = ocalls
+local pchild = oe.Instance.new("Part", pfolder)
+check("selfcheck8/new_valid_parent_ok", pchild.Parent == pfolder and #pfolder:GetChildren() == 1
+and #oe.instances == n2 + 1 and ocalls == c2 + 1)
+local uis = e.game:GetService("UserInputService")
+local kcE = e.Enum.KeyCode.E
+local began = 0
+local began_input
+uis.InputBegan:Connect(function(inp) began = began + 1; began_input = inp end)
+e:press_key(kcE, true)
+eq("selfcheck8/key_enum_press_fires", began, 1)
+eq("selfcheck8/key_enum_input_name", began_input.KeyCode, "E")
+check("selfcheck8/key_enum_isdown", uis:IsKeyDown(kcE) == true and uis:IsKeyDown("E") == true)
+e:press_key(kcE, false)
+check("selfcheck8/key_enum_release", uis:IsKeyDown(kcE) == false and uis:IsKeyDown("E") == false)
+e:press_key("F", true)
+check("selfcheck8/key_string_isdown_enum", uis:IsKeyDown(e.Enum.KeyCode.F) == true)
+e:press_key("F", false)
+check("selfcheck8/key_bad_arg_rejected",
+(raises(function() uis:IsKeyDown({}) end)) and (raises(function() uis:IsKeyDown(5) end)))
+check("selfcheck8/key_other_enum_rejected",
+(raises(function() e:press_key(e.Enum.UserInputType.MouseButton1, true) end)))
+local rs = e.game:GetService("RunService")
+local fired = { a = 0, b = 0, c = 0 }
+rs:BindToRenderStep("same", 10, function() fired.a = fired.a + 1 end)
+rs:BindToRenderStep("same", 20, function() fired.b = fired.b + 1 end)
+rs:BindToRenderStep("other", 30, function() fired.c = fired.c + 1 end)
+eq("selfcheck8/bind_same_name_once", #rs._bound, 2)
+e:advance(1 / 60)
+check("selfcheck8/bind_same_name_replaced",
+fired.a == 0 and fired.b == 1 and fired.c == 1)
+rs:UnbindFromRenderStep("same")
+e:advance(1 / 60)
+check("selfcheck8/bind_unbind_after_replace", fired.b == 1 and fired.c == 2)
+local ss = e.globals.string.split
+local parts_inf = ss("a,b,c", ",", math.huge)
+check("selfcheck8/split_inf_parts", #parts_inf == 3
+and parts_inf[1] == "a" and parts_inf[2] == "b" and parts_inf[3] == "c")
+local parts_one = ss("a,b,c", ",", 1)
+check("selfcheck8/split_one_parts", #parts_one == 2 and parts_one[2] == "b,c")
+check("selfcheck8/split_bad_maxparts",
+(raises(function() ss("a,b", ",", -1) end))
+and (raises(function() ss("a,b", ",", 1.5) end))
+and (raises(function() ss("a,b", ",", 0 / 0) end)))
+e:route("mock.local/badstr", function() return { status = "200", body = "x" } end)
+e:route("mock.local/badzero", function() return { status = 0, body = "x" } end)
+e:route("mock.local/badnan", function() return { status = 0 / 0, body = "x" } end)
+e:route("mock.local/good", function() return { status = 201, body = "ok" } end)
+local s_ok1, s_e1 = raises(function() e.HttpService:RequestAsync({ Url = "https://mock.local/badstr" }) end)
+local s_ok2, s_e2 = raises(function() e.HttpService:RequestAsync({ Url = "https://mock.local/badzero" }) end)
+local s_ok3, s_e3 = raises(function() e.HttpService:RequestAsync({ Url = "https://mock.local/badnan" }) end)
+check("selfcheck8/status_bad_rejected", s_ok1 and s_ok2 and s_ok3
+and string.find(s_e1, "integer 100-599", 1, true) ~= nil
+and string.find(s_e2, "integer 100-599", 1, true) ~= nil
+and string.find(s_e3, "integer 100-599", 1, true) ~= nil)
+local r_good = e.HttpService:RequestAsync({ Url = "https://mock.local/good" })
+check("selfcheck8/status_good_ok", r_good.StatusCode == 201 and r_good.Body == "ok"
+and r_good.Success == true)
+local d8 = e.Instance.new("Part")
+local kid8 = e.Instance.new("Part")
+kid8.Parent = d8
+local dlog = {}
+local dcalls, kcalls = 0, 0
+local seen_parent_destroyed, seen_kid_destroyed
+d8.Destroying:Connect(function()
+dcalls = dcalls + 1
+seen_parent_destroyed = d8:IsDestroyed()
+dlog[#dlog + 1] = "D:Par:" .. tostring(seen_parent_destroyed)
+d8:AddTag("during")
+d8.Name = "Renamed"
+local re = d8:Destroy()
+dlog[#dlog + 1] = "re:" .. tostring(re)
+end)
+kid8.Destroying:Connect(function()
+kcalls = kcalls + 1
+seen_kid_destroyed = kid8:IsDestroyed()
+dlog[#dlog + 1] = "D:Kid:" .. tostring(seen_kid_destroyed)
+end)
+d8:Destroy()
+eq("selfcheck8/destroying_parent_not_destroyed_yet", seen_parent_destroyed, false)
+eq("selfcheck8/destroying_kid_not_destroyed_yet", seen_kid_destroyed, false)
+eq("selfcheck8/destroying_fired_once", dcalls, 1)
+eq("selfcheck8/destroying_kid_fired_once", kcalls, 1)
+eq("selfcheck8/destroying_order", table.concat(dlog, ","),
+"D:Par:false,re:nil,D:Kid:false")
+check("selfcheck8/destroying_changes_applied", d8.Name == "Renamed"
+and d8:HasTag("during") and #d8:GetTags() == 1)
+check("selfcheck8/destroyed_after_destroying", d8:IsDestroyed() and kid8:IsDestroyed()
+and d8.Destroying:Count() == 0)
+local ea, eb = M.new(), M.new()
+local ty8 = ea.globals.typeof
+check("selfcheck8/typeof_cross_env_enum_item", ty8(eb.Enum.KeyCode.E) == "EnumItem")
+check("selfcheck8/typeof_cross_env_enum_type", ty8(eb.Enum.KeyCode) == "Enum")
+check("selfcheck8/typeof_cross_env_instance", ty8(eb.Instance.new("Part")) == "Instance")
+check("selfcheck8/typeof_plain_and_own", ty8({}) == "table" and ty8(ea.Enum.KeyCode.E) == "EnumItem")
 end
 print(string.format("MOCK ENV TEST: pass=%d fail=%d", pass, fail))
 return { pass = pass, fail = fail }
